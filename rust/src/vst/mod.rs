@@ -372,6 +372,11 @@ impl Plug {
         self.flags & EFF_FLAGS_HAS_EDITOR != 0
     }
 
+    /// VST3: edits from the window not yet taken by the processor (its state would miss them).
+    fn edits_pending(&self) -> bool {
+        self.v3.as_ref().is_some_and(|v| v.edits_pending())
+    }
+
     fn unload(&self) {
         self.close_editor();
         if self.unloaded.swap(true, Ordering::AcqRel) {
@@ -568,8 +573,11 @@ fn set_rate(rate: u32) {
 unsafe extern "C" fn host_cb(effect: *mut c_void, opcode: i32, index: i32, value: isize, ptr: *mut c_void, _opt: f32) -> isize {
     match opcode {
         // automate, beginEdit, endEdit — the plugin state changed
+        // (automate also comes from processReplacing: the audio thread never waits for the lock)
         0 | 43 | 44 => {
-            if let Some(p) = plug_of(effect) {
+            if let Ok(m) = BY_EFF.try_lock()
+                && let Some(p) = m.get(&(effect as usize)).and_then(|w| w.upgrade())
+            {
                 p.dirty.store(true, Ordering::Relaxed);
             }
             0
@@ -632,6 +640,9 @@ struct Mgr {
     errs: HashMap<String, String>,
     rate: u32,
     mp: Option<Arc<MicCtl>>,
+    /// taken out of the chain while the microphone thread may still be inside the old one: unloaded
+    /// after a later publish confirms it has left
+    parked: Vec<Arc<Plug>>,
 }
 
 thread_local! {
@@ -686,25 +697,37 @@ pub fn sync() {
         let mut m = m.borrow_mut();
         m.plugs = next;
         m.errs = errs;
+        m.parked.extend(drop);
     });
-    publish(); // waits until the microphone thread has left the old chain
-    for p in drop {
-        logf!("vst: unloaded {}", p.name);
-        p.unload();
+    // waits until the microphone thread has left the old chain; if it has not, the dropped
+    // plugins stay loaded until a later publish
+    if publish() {
+        unload_parked();
     }
     update_status(&want);
 }
 
-/// The new chain for the microphone thread.
-fn publish() {
-    let (mp, chain) = MGR.with(|m| {
+/// (UI thread) Unloads the plugins taken out of the chain.
+fn unload_parked() {
+    for p in MGR.with(|m| std::mem::take(&mut m.borrow_mut().parked)) {
+        logf!("vst: unloaded {}", p.name);
+        p.unload();
+    }
+}
+
+/// The new chain for the microphone thread. false — the thread was still inside the old chain
+/// (it is left in place, not freed).
+fn publish() -> bool {
+    let (mp, chain, parked) = MGR.with(|m| {
         let m = m.borrow();
-        (m.mp.clone(), m.plugs.clone())
+        (m.mp.clone(), m.plugs.clone(), !m.parked.is_empty())
     });
-    let Some(mp) = mp else { return };
+    let Some(mp) = mp else { return true };
     if chain.is_empty() {
-        mp.set_ext(None, Duration::from_millis(200));
-        return;
+        // with parked plugins an empty chain is still installed: set_ext checks the thread
+        // has left only when it replaces a chain
+        let e: Option<Box<crate::dsp::ExtFn>> = if parked { Some(Box::new(|_: &mut [f32], _: usize| {})) } else { None };
+        return mp.set_ext(e, Duration::from_millis(200));
     }
     mp.set_ext(
         Some(Box::new(move |buf: &mut [f32], ch: usize| {
@@ -722,7 +745,7 @@ fn publish() {
             }
         })),
         Duration::from_millis(200),
-    );
+    )
 }
 
 /// (UI thread) The microphone stream started at ctl.rate.
@@ -736,7 +759,23 @@ pub fn attach(ctl: &Arc<MicCtl>) {
         (old, changed)
     });
     if let Some(o) = old {
-        o.set_ext(None, Duration::from_millis(200));
+        if o.set_ext(None, Duration::from_millis(200)) {
+            unload_parked();
+        } else {
+            // the old stream's thread may still be inside its chain: those plugins stay with it (never
+            // unloaded, the chain it holds is not freed) and fresh ones load for the new stream
+            save_state();
+            let stuck = MGR.with(|m| {
+                let mut m = m.borrow_mut();
+                let mut v = std::mem::take(&mut m.plugs);
+                v.append(&mut m.parked);
+                v
+            });
+            for p in &stuck {
+                logf!("vst: {} left to the old microphone stream", p.name);
+                p.close_editor();
+            }
+        }
     }
     if changed {
         set_rate(rate);
@@ -781,13 +820,21 @@ pub fn status() -> Vec<VstInfo> {
 fn save_state() {
     let mut states = HashMap::new();
     for p in plugs() {
-        if (p.dirty.swap(false, Ordering::Relaxed) || p.editor.load(Ordering::Relaxed) != 0)
-            && let Some(b) = p.chunk()
-        {
+        if !(p.dirty.swap(false, Ordering::Relaxed) || p.editor.load(Ordering::Relaxed) != 0) {
+            continue;
+        }
+        // edits the processor has not taken yet (the chain is idle): saved on a later try
+        if p.edits_pending() {
+            p.dirty.store(true, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(b) = p.chunk() {
             states.insert(p.id.clone(), base64_encode(&b));
         }
     }
-    if states.is_empty() {
+    // unchanged states are not written (an open editor is read every 10 s)
+    let changed = !states.is_empty() && config::with(|c| c.mic_fx.plugins.iter().any(|s| states.get(&s.id).is_some_and(|v| *v != s.state)));
+    if !changed {
         return;
     }
     config::set(|c| {
@@ -804,6 +851,10 @@ pub fn timer() {
     if !plugs().is_empty() {
         save_state();
     }
+    // plugins left loaded after a timed-out publish: retried until the thread has left
+    if MGR.with(|m| !m.borrow().parked.is_empty()) && publish() {
+        unload_parked();
+    }
 }
 
 fn edit(id: &str) {
@@ -819,7 +870,7 @@ fn edit(id: &str) {
 /// and risky).
 pub fn shutdown() {
     save_state();
-    for p in plugs() {
+    for p in plugs().into_iter().chain(MGR.with(|m| m.borrow().parked.clone())) {
         p.close_editor();
     }
     // a clean exit: not a crash, and the count of crashes in a row starts again

@@ -11,7 +11,10 @@
 
 use std::{
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -59,10 +62,44 @@ fn selector() -> Option<PathBuf> {
     ["DeviceSelector.exe", "Configurator.exe"].into_iter().map(|f| d.join(f)).find(|p| p.is_file())
 }
 
+/// How config.txt is stored.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Enc {
+    Utf8,
+    Utf8Bom,
+    /// UTF-16 LE with a BOM
+    Utf16,
+    /// anything else (an ANSI code page): read lossily, only its ASCII lines matter here
+    Other,
+}
+
+/// config.txt as text and its encoding.
+fn decode_config(b: &[u8]) -> (String, Enc) {
+    let (bom, rest) = match b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(r) => (true, r),
+        None => (false, b),
+    };
+    if let Ok(s) = std::str::from_utf8(rest) {
+        return (s.to_string(), if bom { Enc::Utf8Bom } else { Enc::Utf8 });
+    }
+    if let Some(r) = b.strip_prefix(&[0xFF, 0xFE])
+        && r.len() % 2 == 0
+        && let Ok(s) = String::from_utf16(&r.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+    {
+        return (s, Enc::Utf16);
+    }
+    (String::from_utf8_lossy(b).into_owned(), Enc::Other)
+}
+
+/// The text of config.txt in any of its encodings.
+fn read_config(dir: &std::path::Path) -> Option<String> {
+    std::fs::read(dir.join("config.txt")).ok().map(|b| decode_config(&b).0)
+}
+
 /// config.txt includes our file and we may write it (the setup has been done).
 fn ready() -> bool {
     let Some(dir) = config_dir() else { return false };
-    let inc = std::fs::read_to_string(dir.join("config.txt")).is_ok_and(|s| s.lines().any(|l| l.trim().eq_ignore_ascii_case(INCLUDE)));
+    let inc = read_config(&dir).is_some_and(|s| s.lines().any(|l| l.trim().eq_ignore_ascii_case(INCLUDE)));
     inc && std::fs::OpenOptions::new().append(true).open(dir.join(FILE)).is_ok()
 }
 
@@ -138,18 +175,39 @@ pub struct ApoStatus {
     pub auto_eq: Option<(String, String)>,
 }
 
+/// What status reads from files and the registry, and what it was read for.
+struct StatusRead {
+    /// the output device, devices, settings
+    key: (String, u64, u64),
+    /// config.txt's time of change
+    stamp: Option<SystemTime>,
+    at: std::time::Instant,
+    ready: bool,
+    samples: bool,
+    dev: bool,
+    sysfx_off: bool,
+}
+
+/// Cleared by what changes Equalizer APO's files or devices (the setup, the Device Selector).
+static READ: Mutex<Option<StatusRead>> = Mutex::new(None);
+
 pub fn status(c: &Config, out_id: &str, out_name: &str) -> ApoStatus {
-    let installed = config_dir().is_some();
-    if !installed {
-        return ApoStatus::default();
+    let Some(dir) = config_dir() else { return ApoStatus::default() };
+    // read again when config.txt, the device, devices or settings change, and at least every 10 s
+    let stamp = std::fs::metadata(dir.join("config.txt")).and_then(|m| m.modified()).ok();
+    let key = (out_id.to_string(), crate::audio::dev_generation(), crate::config::generation());
+    let mut r = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.as_ref().is_some_and(|r| r.key == key && r.stamp == stamp && r.at.elapsed() < Duration::from_secs(10)) {
+        *r = Some(StatusRead { key, stamp, at: std::time::Instant::now(), ready: ready(), samples: samples_on(), dev: active_on(out_id), sysfx_off: sysfx_off(out_id) });
     }
+    let Some(r) = r.as_ref() else { return ApoStatus::default() };
     ApoStatus {
-        installed,
-        ready: ready(),
-        dev: active_on(out_id),
-        sysfx_off: sysfx_off(out_id),
+        installed: true,
+        ready: r.ready,
+        dev: r.dev,
+        sysfx_off: r.sysfx_off,
         hs: is_hw_headset(out_name),
-        samples: samples_on(),
+        samples: r.samples,
         auto_eq: c.auto_eq.get(out_id).map(|a| (a.name.clone(), a.src.clone())),
     }
 }
@@ -193,6 +251,7 @@ pub fn setup() {
         None => "cancelled".to_string(),
     });
     LAST.lock().unwrap().clear(); // written anew
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
     sync(&crate::config::get());
 }
 
@@ -201,6 +260,7 @@ pub fn choose_devices() {
     if let Some(s) = selector() {
         let r = run_elevated(&s.to_string_lossy(), "");
         logf!("apo: device selector closed ({r:?})");
+        *READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -222,7 +282,7 @@ fn samples_only(text: &str) -> bool {
 
 /// The samples of Equalizer APO still work (a −6 dB preamp, a bass boost) next to our curve.
 fn samples_on() -> bool {
-    config_dir().and_then(|d| std::fs::read_to_string(d.join("config.txt")).ok()).is_some_and(|t| samples_only(&t))
+    config_dir().and_then(|d| read_config(&d)).is_some_and(|t| samples_only(&t))
 }
 
 /// (the elevated copy: `arcmix.exe --apo-setup <user>`) Adds the include to config.txt and gives the
@@ -230,21 +290,43 @@ fn samples_on() -> bool {
 pub fn elevated_setup(user: &str) -> i32 {
     let Some(dir) = config_dir() else { return 2 };
     let cfg = dir.join("config.txt");
-    let text = std::fs::read_to_string(&cfg).unwrap_or_default();
-    // the sample settings of a fresh install (a preamp and example.txt) would change the sound too: they
-    // are commented out when nothing else of the user's is there; anything the user wrote stays as it is
-    let mut out: String = if samples_only(&text) {
-        text.lines().map(|l| if is_sample(l) { format!("# {l}") } else { l.to_string() }).collect::<Vec<_>>().join("\r\n")
-    } else {
-        text.clone()
+    // only a missing file is empty: one that cannot be read is never replaced
+    let bytes = match std::fs::read(&cfg) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return 3,
     };
-    if !text.lines().any(|l| l.trim().eq_ignore_ascii_case(INCLUDE)) {
-        out.push_str("\r\n# Arcmix: the equalizer set in Arcmix\r\n");
-        out.push_str(INCLUDE);
-        out.push_str("\r\n");
-    }
-    if out != text && std::fs::write(&cfg, out).is_err() {
-        return 3;
+    let (text, enc) = decode_config(&bytes);
+    let has_include = text.lines().any(|l| l.trim().eq_ignore_ascii_case(INCLUDE));
+    let add = format!("\r\n# Arcmix: the equalizer set in Arcmix\r\n{INCLUDE}\r\n");
+    if enc == Enc::Other {
+        // not UTF-8 / UTF-16: the include is appended as ASCII bytes and the rest stays byte for byte;
+        // zero bytes mean another wide encoding, where ASCII would not fit
+        if !has_include && (bytes.contains(&0) || std::fs::OpenOptions::new().append(true).open(&cfg).and_then(|mut f| std::io::Write::write_all(&mut f, add.as_bytes())).is_err()) {
+            return 3;
+        }
+    } else {
+        // the sample settings of a fresh install (a preamp and example.txt) would change the sound too: they
+        // are commented out when nothing else of the user's is there; anything the user wrote stays as it is
+        let mut out: String = if samples_only(&text) {
+            text.lines().map(|l| if is_sample(l) { format!("# {l}") } else { l.to_string() }).collect::<Vec<_>>().join("\r\n")
+        } else {
+            text.clone()
+        };
+        if !has_include {
+            out.push_str(&add);
+        }
+        if out != text {
+            // written back in the file's own encoding
+            let raw: Vec<u8> = match enc {
+                Enc::Utf16 => [0xFF, 0xFE].into_iter().chain(out.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+                Enc::Utf8Bom => [0xEF, 0xBB, 0xBF].into_iter().chain(out.bytes()).collect(),
+                _ => out.into_bytes(),
+            };
+            if std::fs::write(&cfg, raw).is_err() {
+                return 3;
+            }
+        }
     }
     let file = dir.join(FILE);
     if !file.exists() && std::fs::write(&file, "# Arcmix\r\n").is_err() {
@@ -317,6 +399,10 @@ pub fn sync(c: &Config) {
     if config_dir().is_none() {
         return;
     }
+    // runs on threads may finish out of order: one older than the last that got to the file writes nothing
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::AcqRel) + 1;
     let c = c.clone();
     std::thread::spawn(move || {
         let Some(dir) = config_dir() else { return };
@@ -326,7 +412,7 @@ pub fn sync(c: &Config) {
         }).collect();
         let text = render(&c, &devs);
         let mut last = LAST.lock().unwrap();
-        if *last == text {
+        if DONE.fetch_max(run, Ordering::AcqRel) > run || *last == text {
             return;
         }
         if let Err(e) = std::fs::write(dir.join(FILE), &text) {
@@ -451,6 +537,17 @@ mod tests {
         assert!(samples_only("Preamp: -6 dB\nInclude: example.txt\nGraphicEQ: 25 0; 40 0; 63 0\n# Arcmix\nInclude: arcmix.txt"));
         assert!(!samples_only("Preamp: -6 dB\nInclude: example.txt\nGraphicEQ: 25 3; 40 0"), "the user's own curve");
         assert!(!samples_only("# Preamp: -6 dB\nInclude: arcmix.txt"), "commented already");
+    }
+
+    #[test]
+    fn config_encodings() {
+        let w: Vec<u8> = [0xFF, 0xFE].into_iter().chain("Include: arcmix.txt\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(decode_config(&w), ("Include: arcmix.txt\r\n".to_string(), Enc::Utf16));
+        assert_eq!(decode_config(b"\xEF\xBB\xBFPreamp: -6 dB").1, Enc::Utf8Bom);
+        assert_eq!(decode_config(b"Preamp: -6 dB").1, Enc::Utf8);
+        let (t, e) = decode_config(b"# \xCF\xF0\xE8\xE2\xB3\xF2\r\nInclude: arcmix.txt");
+        assert_eq!(e, Enc::Other);
+        assert!(t.lines().any(|l| l.trim().eq_ignore_ascii_case(INCLUDE)));
     }
 
     #[test]

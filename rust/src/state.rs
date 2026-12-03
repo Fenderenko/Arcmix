@@ -24,15 +24,11 @@ pub struct AppJson {
     pub sound: bool,
     /// app volume 0..100 (-1 — unknown: an app without sound)
     pub vol: i32,
-    /// its own output device ("" — as in Windows)
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub out: String,
 }
 
 #[derive(Serialize)]
 pub struct CfgJson {
     pub theme: String,
-    pub lang: String,
     pub mode: String,
     #[serde(rename = "lowBattery")]
     pub low_battery: bool,
@@ -138,8 +134,6 @@ pub struct StateJson {
     pub have_batt: bool,
     pub battery: i32,
     pub charging: bool,
-    pub game: i32,
-    pub chat: i32,
     pub pos: i32,
     pub cfg: CfgJson,
     pub apps: Vec<AppJson>,
@@ -207,7 +201,6 @@ pub fn build_apps() -> Vec<AppJson> {
             playing: s.playing,
             sound: s.playing && audio::audible(&k),
             vol: (s.vol * 100.0 + 0.5) as i32,
-            out: c.app_outs.get(&k).cloned().unwrap_or_default(),
             ..Default::default()
         });
     }
@@ -223,7 +216,6 @@ pub fn build_apps() -> Vec<AppJson> {
             running: audio::is_running(k),
             // no sound yet: the level is remembered and set once it plays (volume memory)
             vol: if c.on("volmem") { c.app_vols.get(k).map_or(100, |v| (v * 100.0).round() as i32) } else { -1 },
-            out: c.app_outs.get(k).cloned().unwrap_or_default(),
             ..Default::default()
         });
     }
@@ -253,6 +245,8 @@ pub fn build() -> StateJson {
     let features = config::FEATURE_KEYS.iter().map(|k| (k.to_string(), c.on(k))).collect();
     let (route, mic_fx) = router::status(&c);
     let device = devices::state();
+    // each taken once per build (a state goes out on every change)
+    let (out, mic) = (audio::out_state(), audio::mic_state());
     let nb = device.eq.as_ref().map(|e| e.bands).unwrap_or(10);
     let (mut eq, mut eq_preset) = (c.eq.clone(), c.eq_preset.clone());
     if eq.len() != nb {
@@ -264,12 +258,9 @@ pub fn build() -> StateJson {
         have_batt: hs.have_batt,
         battery: hs.batt_pct,
         charging: hs.charging,
-        game: 100 - p.max(0),
-        chat: 100 - (-p).max(0),
         pos: p,
         cfg: CfgJson {
             theme: c.theme.clone(),
-            lang: c.lang.clone(),
             mode: c.mode.clone(),
             low_battery: c.low_battery,
             wheel_mode: c.wheel_mode.clone(),
@@ -322,10 +313,10 @@ pub fn build() -> StateJson {
             features,
         },
         apps: build_apps(),
-        mic: audio::mic_state(),
+        mic_muted: mic.cont.as_ref().and_then(|c| headset::mic_muted_at(c)),
+        mic,
         eq,
         eq_preset,
-        mic_muted: crate::audio::mic_state().cont.and_then(|c| headset::mic_muted_at(&c)),
         batteries: (!hs.extra_batt.is_empty()).then(|| hs.extra_batt.clone()),
         device,
         version: APP_VER,
@@ -342,15 +333,9 @@ pub fn build() -> StateJson {
         monitor: router::monitor_status(),
         hotkey_err: hotkeys::fails(),
         win_call: audio::win_call_state(),
-        apo: {
-            let o = audio::out_state();
-            crate::apo::status(&c, &o.id, &o.name)
-        },
-        apo_mod: {
-            let o = audio::out_state();
-            crate::apomod::status(&o.id, &o.name)
-        },
-        out: audio::out_state(),
+        apo: crate::apo::status(&c, &out.id, &out.name),
+        apo_mod: crate::apomod::status(&out.id, &out.name),
+        out,
         outs: audio::outs_state(),
         win: wintheme::get(),
         cable: audio::cable_state(),

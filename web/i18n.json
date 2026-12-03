@@ -4428,16 +4428,6 @@
    "pt": "Este não é um arquivo de configurações do Arcmix.",
    "tr": "Bu bir Arcmix ayar dosyası değil."
   },
-  "Цей кабель уже використовує маршрутизація — оберіть інший.": {
-   "de": "Dieses Kabel wird bereits vom Routing genutzt – wähle ein anderes.",
-   "en": "This cable is already used by routing — choose another one.",
-   "es": "Este cable ya lo usa el enrutamiento: elige otro.",
-   "fr": "Ce câble est déjà utilisé par le routage — choisissez-en un autre.",
-   "it": "Questo cavo è già usato dall'instradamento: scegline un altro.",
-   "pl": "Ten kabel jest już używany przez routing — wybierz inny.",
-   "pt": "Este cabo já é usado pelo roteamento — escolha outro.",
-   "tr": "Bu kablo zaten yönlendirmede kullanılıyor — başka birini seçin."
-  },
   "Ця версія Windows не дозволяє направляти програми автоматично — зробіть це вручну: Параметри → Система → Звук → Мікшер гучності.": {
    "de": "Diese Windows-Version erlaubt kein automatisches Umleiten – mach es manuell: Einstellungen → System → Sound → Lautstärkemixer.",
    "en": "This Windows version doesn't allow routing apps automatically — do it manually: Settings → System → Sound → Volume mixer.",

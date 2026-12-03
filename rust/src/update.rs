@@ -114,7 +114,7 @@ pub fn after_update(pid: u32) {
     };
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            WaitForSingleObject(h, 20_000);
+            WaitForSingleObject(h, 60_000);
             let _ = CloseHandle(h);
         }
     }

@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use crate::util;
 
-/// The battery of the current Bluetooth output: the device search runs once per endpoint, the value
-/// is read again at most once a minute (Windows itself updates it rarely).
+/// The battery of the current Bluetooth output: the device search runs once per endpoint (again once a
+/// minute while not found: new headphones publish the battery a bit later), the value is read again at
+/// most once a minute (Windows itself updates it rarely).
 #[derive(Default)]
 pub struct Cache {
     endpoint: String,
@@ -34,10 +35,13 @@ impl Cache {
     /// (audio thread) Percent, or -1 when Windows does not know it.
     pub fn get(&mut self, endpoint: &str) -> i32 {
         if self.endpoint != endpoint {
-            *self = Cache { endpoint: endpoint.to_string(), inst: find(endpoint), read_at: None, pct: -1 };
+            *self = Cache { endpoint: endpoint.to_string(), inst: None, read_at: None, pct: -1 };
         }
         if self.read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             self.read_at = Some(Instant::now());
+            if self.inst.is_none() {
+                self.inst = find(endpoint);
+            }
             self.pct = self.inst.as_deref().and_then(read).map_or(-1, i32::from);
         }
         self.pct

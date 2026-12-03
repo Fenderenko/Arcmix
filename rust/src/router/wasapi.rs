@@ -37,8 +37,6 @@ pub fn err_hint(err: &str) -> &'static str {
         "Вивід не може бути тим самим пристроєм, що й вхід."
     } else if err.contains("mic input is a virtual cable") {
         "Мікрофоном обрано віртуальний кабель — оберіть справжній мікрофон."
-    } else if err.contains("already used by routing") {
-        "Цей кабель уже використовує маршрутизація — оберіть інший."
     } else if err.contains("unsupported device format") || err.contains("0x88890008") {
         "Непідтримуваний формат пристрою."
     } else {

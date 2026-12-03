@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicU16, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -130,8 +130,6 @@ struct AppReq {
     cat: String,
     /// app volume 0..100
     vol: Option<f64>,
-    /// its own output device ("" — as in Windows)
-    out: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -156,7 +154,6 @@ struct EqUserReq {
     name: String,
     /// rename: the new name
     to: String,
-    icon: String,
     bands: Vec<f64>,
     freqs: Vec<f64>,
 }
@@ -201,8 +198,6 @@ struct RouteReq {
 #[serde(default)]
 struct MicFxReq {
     on: Option<bool>,
-    #[serde(rename = "in")]
-    input: Option<String>,
     out: Option<String>,
     gate: Option<f64>,
     ceil: Option<f64>,
@@ -259,23 +254,9 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
         }
         "/api/app" => {
             if let Some(v) = r.json::<AppReq>() {
-                match (v.vol, v.out) {
-                    (Some(vol), _) => audio::set_app_volume(&v.exe, (vol / 100.0) as f32),
-                    (None, Some(out)) => {
-                        let e = crate::appinfo::canonical(&v.exe.trim().to_lowercase()).to_string();
-                        if !e.is_empty() {
-                            config::set(|c| {
-                                if out.is_empty() {
-                                    c.app_outs.remove(&e);
-                                } else {
-                                    c.app_outs.insert(e, out);
-                                }
-                            });
-                            audio::reapply();
-                            notify_subs();
-                        }
-                    }
-                    (None, None) => {
+                match v.vol {
+                    Some(vol) => audio::set_app_volume(&v.exe, (vol / 100.0) as f32),
+                    None => {
                         set_app_cat(&v.exe, &v.cat);
                         util::post_ui(crate::WM_CFG_CHG, 0);
                     }
@@ -363,7 +344,6 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
                 name: String,
                 src: String,
                 on: Option<bool>,
-                remove: bool,
             }
             let Some(v) = r.json::<V>() else { return Reply::NoContent };
             if let Some(q) = v.q {
@@ -375,11 +355,7 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
             if v.dev.is_empty() {
                 return Reply::NoContent;
             }
-            if v.remove {
-                config::set(|c| {
-                    c.auto_eq.remove(&v.dev);
-                });
-            } else if let Some(on) = v.on {
+            if let Some(on) = v.on {
                 config::set(|c| {
                     if let Some(a) = c.auto_eq.get_mut(&v.dev) {
                         a.on = on;
@@ -501,7 +477,7 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
                 for x in [&v.game, &v.chat, &v.media].into_iter().flatten() {
                     audio::enable_cable(x, false);
                 }
-                config::set(|c| {
+                let changed = config::set_changed(|c| {
                     let rc = &mut c.route;
                     if let Some(x) = v.on {
                         rc.on = x;
@@ -522,22 +498,23 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
                         rc.auto = x;
                     }
                 });
-                util::post_ui(crate::WM_CFG_CHG, 0);
+                if changed {
+                    util::post_ui(crate::WM_CFG_CHG, 0);
+                }
             }
             Reply::NoContent
         }
         "/api/micfx" => {
             if let Some(v) = r.json::<MicFxReq>() {
-                config::set(|c| {
+                // slider values only (sent several times a second while dragged): written to disk once, later
+                let values = v.on.is_none() && v.out.is_none() && v.denoise.is_none() && v.denoise_kind.is_none() && v.nv_mode.is_none() && v.comp.is_none() && v.order.is_none() && v.sleep.is_none();
+                let out = v.out.clone();
+                let apply = |c: &mut Config| {
                     let m = &mut c.mic_fx;
                     if let Some(x) = v.on {
                         m.on = x;
                     }
-                    if let Some(x) = v.input {
-                        c.mic_dev = x; // older windows: now the same microphone as on the main screen
-                    }
-                    let m = &mut c.mic_fx;
-                    if let Some(x) = v.out.clone() {
+                    if let Some(x) = out {
                         m.out = x;
                     }
                     if let Some(x) = v.gate {
@@ -576,7 +553,12 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
                     if let Some(x) = v.sleep {
                         m.sleep = x;
                     }
-                });
+                };
+                if values {
+                    config::set_later(apply);
+                } else {
+                    config::set(apply);
+                }
                 if let Some(x) = &v.out {
                     audio::enable_cable(x, true);
                 }
@@ -728,15 +710,25 @@ fn events(s: &mut TcpStream) {
     if s.write_all(head.as_bytes()).is_err() || !send(s) {
         return;
     }
+    // at most one state per MIN_GAP: the first change of a burst goes at once, the ones during the gap
+    // fold into the single pending signal and leave with the state built after it
+    const MIN_GAP: Duration = Duration::from_millis(80);
+    let mut last = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_secs(20)) {
             Ok(()) => {
                 if fly::HIDDEN.load(Ordering::Relaxed) {
                     continue;
                 }
+                let wait = MIN_GAP.saturating_sub(last.elapsed());
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                    let _ = rx.try_recv();
+                }
                 if !send(s) {
                     return;
                 }
+                last = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if s.write_all(b": ping\n\n").and_then(|_| s.flush()).is_err() {
@@ -831,7 +823,8 @@ fn set_eq(mut v: EqReq) {
     }
     if matches!(v.target.as_str(), "all" | "game" | "chat" | "media") {
         if v.bands.len() == 10 {
-            config::set(|c| {
+            // dragged bands send a few curves a second: written to disk once, later
+            config::set_later(|c| {
                 let se = c.soft_eq.entry(v.target.clone()).or_default();
                 se.bands = v.bands.clone();
                 se.preset = v.preset.clone();
@@ -842,7 +835,7 @@ fn set_eq(mut v: EqReq) {
         return;
     }
     // "custom" — a changed curve not saved as a preset: it is the curve itself (c.eq)
-    config::set(|c| {
+    config::set_later(|c| {
         c.eq = v.bands.clone();
         c.eq_preset = v.preset.clone();
     });
@@ -860,7 +853,7 @@ fn eq_user(v: EqUserReq) {
             if name.is_empty() || v.bands.len() < 3 || v.bands.len() > 12 || v.bands.len() != v.freqs.len() {
                 return;
             }
-            let p = EqUserPreset { name: name.clone(), bands: v.bands.iter().map(|b| b.clamp(-12.0, 12.0)).collect(), freqs: v.freqs.clone(), icon: v.icon.clone() };
+            let p = EqUserPreset { name: name.clone(), bands: v.bands.iter().map(|b| b.clamp(-12.0, 12.0)).collect(), freqs: v.freqs.clone(), icon: String::new() };
             match c.eq_user.iter().position(|x| same(&x.name, &name)) {
                 Some(i) => c.eq_user[i] = p,
                 None if c.eq_user.len() < 24 => c.eq_user.push(p),

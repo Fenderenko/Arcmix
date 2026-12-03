@@ -37,6 +37,8 @@ struct Rec {
     len: usize,
     max: usize,
     ch: usize,
+    /// the output rate it was recorded at
+    rate: u32,
     play_pos: usize,
 }
 
@@ -121,7 +123,13 @@ pub fn monitor_set(op: &str) {
                     MODE.store(PLAY, Ordering::Relaxed);
                 }
             }
-            _ => MODE.store(if r.len > 0 { READY } else { OFF }, Ordering::Relaxed),
+            _ if r.len > 0 => MODE.store(READY, Ordering::Relaxed),
+            _ => {
+                MODE.store(OFF, Ordering::Relaxed);
+                // no recording to keep: the 5 s buffer is freed
+                (r.len, r.max, r.play_pos) = (0, 0, 0);
+                r.rec = Vec::new();
+            }
         }
     }
     resync();
@@ -140,8 +148,14 @@ pub(super) fn mix(buf: &mut [f32], inp: &[f32], of: &SampleFmt) {
             let done = {
                 let mut g = lock(&REC);
                 let r = &mut *g;
+                if MODE.load(Ordering::Relaxed) != RECORD {
+                    // stopped meanwhile (the buffer may be freed)
+                    buf.fill(0.0);
+                    return;
+                }
                 if r.max == 0 {
                     r.ch = of.channels;
+                    r.rate = of.rate;
                     r.max = REC_SEC * of.rate as usize * of.channels;
                     r.rec.resize(r.max, 0.0);
                 }
@@ -164,8 +178,8 @@ pub(super) fn mix(buf: &mut [f32], inp: &[f32], of: &SampleFmt) {
                 let mut g = lock(&REC);
                 let r = &mut *g;
                 let mut k = 0;
-                if r.ch == of.channels {
-                    // the same device — played as recorded
+                if r.ch == of.channels && r.rate == of.rate {
+                    // the same format — played as recorded; another one ends the playback at once
                     k = buf.len().min(r.len - r.play_pos);
                     buf[..k].copy_from_slice(&r.rec[r.play_pos..r.play_pos + k]);
                     r.play_pos += k;
@@ -237,21 +251,21 @@ fn peak_loop() {
     let Some(enm) = en.get().cloned() else { return };
     let dev = config::with(|c| c.mic_dev.clone());
     let id = if dev.is_empty() { com::auto_mic_id(&enm) } else { dev.clone() };
+    let failed = || {
+        PEAK_ERR.store(true, Ordering::Relaxed);
+        while alive() {
+            // no new attempts while the window stays open
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        PEAK_ERR.store(false, Ordering::Relaxed);
+    };
     let c = match wasapi::open(&enm, &id, false, false) {
         Ok(c) => c,
-        Err(_) => {
-            PEAK_ERR.store(true, Ordering::Relaxed);
-            while alive() {
-                // no new attempts while the window stays open
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            PEAK_ERR.store(false, Ordering::Relaxed);
-            return;
-        }
+        Err(_) => return failed(),
     };
     if c.start(0).is_err() {
-        PEAK_ERR.store(true, Ordering::Relaxed);
-        return;
+        drop(c); // the device is not kept open meanwhile
+        return failed();
     }
     PEAK_ERR.store(false, Ordering::Relaxed);
     let mut tmp = Vec::new();

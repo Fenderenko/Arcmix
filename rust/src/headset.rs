@@ -4,7 +4,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Default, Clone)]
@@ -109,9 +112,22 @@ fn all() -> MutexGuard<'static, All> {
     HS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// A WM_HID is posted and the state not read since: changes meanwhile ride on that message.
+static POSTED: AtomicBool = AtomicBool::new(false);
+
+/// (HID threads) The state changed: the UI thread is told, one message for a burst of changes (dial frames).
+pub fn post_changed() {
+    if !POSTED.swap(true, Ordering::AcqRel) {
+        crate::util::post_ui(crate::WM_HID, 0);
+    }
+}
+
 /// The active headset.
 pub fn lock() -> Guard {
     let g = all();
+    // cleared under the lock, before the state is read: a change after this posts a new message (none is lost);
+    // a read from another thread only costs an extra message
+    POSTED.store(false, Ordering::Release);
     let slot = g.active;
     Guard { g, slot }
 }

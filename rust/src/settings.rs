@@ -89,8 +89,9 @@ pub fn import() {
     config::migrate(&mut c);
     let path = util::config_path();
     let _ = fs::rename(&path, path.with_extension("json.bak"));
-    config::replace(c.clone());
-    config::save(&c);
+    config::replace(c);
+    config::allow_write(); // the user chose these settings: they replace an unreadable file too
+    config::save();
     crate::apply_lang();
     logf!("settings imported from {p} (previous saved as config.json.bak)");
     util::post_ui(crate::WM_CFG_CHG, 0);
@@ -102,8 +103,9 @@ pub fn reset() {
     let path = util::config_path();
     let _ = fs::rename(&path, path.with_extension("json.bak"));
     let c = Config { onboarded: true, ..Default::default() };
-    config::replace(c.clone());
-    config::save(&c);
+    config::replace(c);
+    config::allow_write(); // the user chose these settings: they replace an unreadable file too
+    config::save();
     crate::apply_lang();
     logf!("settings reset to defaults (previous saved as config.json.bak)");
     util::post_ui(crate::WM_CFG_CHG, 0);

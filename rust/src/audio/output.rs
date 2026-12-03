@@ -6,34 +6,34 @@
 //! path: Bluetooth, USB or a built-in jack. A wireless headset with a receiver (2.4 GHz) shows up as
 //! the USB receiver only, so the headset itself tells whether it is on.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_DeviceInterface_FriendlyName,
         Foundation::PROPERTYKEY,
         Media::Audio::{
-            AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, EDataFlow, ERole, IDeviceTopology, IMMDevice,
-            IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+            AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+            IMMNotificationClient_Impl,
             Endpoints::{IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl},
             eCapture, eCommunications, eConsole, eRender,
         },
-        System::Com::{CLSCTX_ALL, CoTaskMemFree},
     },
     core::{PCWSTR, implement},
 };
 
 use super::{
     Engine, OutDevJson, OutInfo, com,
-    outprio::{DEV_DISABLED, DEV_UNPLUGGED, OutEp, is_headset_name, is_virtual_name, merge_out_order, move_out, out_top, reorder_out},
+    outprio::{DEV_DISABLED, DEV_UNPLUGGED, OutEp, is_headset_name, is_virtual_name, is_virtual_on, merge_out_order, move_out, out_top, reorder_out},
     shared,
 };
 use crate::{config, headset, logf, server};
 
-/// Device id → bus (the bus of a device does not change — Windows is asked once per device).
 #[derive(Default)]
 pub(super) struct DevWatch {
-    bus: HashMap<String, String>,
     notify: Option<IMMNotificationClient>,
     /// the enumerator the notifications are registered with
     registered: Option<IMMDeviceEnumerator>,
@@ -47,7 +47,13 @@ pub(super) struct DevWatch {
     /// the user put sound on the headset while its receiver says it is off: it counts as on until the
     /// receiver state (connected, powered — as it was then) changes or the user picks another device
     keep_hs: Option<(bool, bool)>,
+    /// active output devices without virtual ones (id, name), for the "Chat" device lookup, with the
+    /// audio::dev_generation and the time they were listed at
+    chat_eps: Option<(u64, Instant, Vec<(String, String)>)>,
 }
+
+/// A volume read is queued on the engine thread (dragging a volume slider gives dozens of notifications a second).
+static VOL_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The volume or mute of the current output changed (keys, Windows, another app): the card in the
 /// window follows. Only a signal — the audio thread reads the device itself.
@@ -56,7 +62,12 @@ struct VolNotify;
 
 impl IAudioEndpointVolumeCallback_Impl for VolNotify_Impl {
     fn OnNotify(&self, _data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        super::refresh_out();
+        if !VOL_PENDING.swap(true, Ordering::AcqRel) {
+            super::run(|e| {
+                VOL_PENDING.store(false, Ordering::Release);
+                e.refresh_out_vol();
+            });
+        }
         Ok(())
     }
 }
@@ -90,29 +101,6 @@ impl IMMNotificationClient_Impl for DevNotify_Impl {
 
     fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
         Ok(())
-    }
-}
-
-/// The device bus — "bt", "usb", "jack" (built-in sound card), "virtual" or "".
-fn endpoint_bus(dev: &IMMDevice) -> String {
-    unsafe {
-        let Ok(topo) = dev.Activate::<IDeviceTopology>(CLSCTX_ALL, None) else { return String::new() };
-        let Ok(conn) = topo.GetConnector(0) else { return String::new() };
-        let Ok(p) = conn.GetDeviceIdConnectedTo() else { return String::new() };
-        let id = p.to_string().unwrap_or_default().to_lowercase();
-        CoTaskMemFree(Some(p.0 as *const _));
-        if id.contains("bth") {
-            "bt"
-        } else if id.contains("usb") {
-            "usb"
-        } else if ["hdaudio", "intelaudio", "acpi", "pci"].iter().any(|k| id.contains(k)) {
-            "jack"
-        } else if id.contains("root#") || id.contains("swd#") {
-            "virtual"
-        } else {
-            ""
-        }
-        .into()
     }
 }
 
@@ -176,17 +164,7 @@ impl Engine {
                 if oi.short.is_empty() {
                     oi.short = oi.name.clone();
                 }
-                let bus = match self.devs.bus.get(&oi.id) {
-                    Some(b) => b.clone(),
-                    None => {
-                        let b = endpoint_bus(&dev);
-                        if self.devs.bus.len() > 32 {
-                            self.devs.bus.clear();
-                        }
-                        self.devs.bus.insert(oi.id.clone(), b.clone());
-                        b
-                    }
-                };
+                let bus = com::device_bus(&dev, &oi.id);
                 let ln = oi.name.to_lowercase();
                 // the headset Arcmix talks to (its receiver says whether it is on); its receiver is the one
                 // to talk to when several are connected
@@ -215,7 +193,7 @@ impl Engine {
                 }
                 oi.conn = if bus == "bt" || ln.contains("hands-free") {
                     "bt"
-                } else if bus == "virtual" || is_virtual_name(&oi.name) {
+                } else if bus == "virtual" || is_virtual_on(&oi.name, &bus) {
                     "virtual"
                 } else if known {
                     match (headset::wireless(), on) {
@@ -234,11 +212,17 @@ impl Engine {
                     oi.batt = self.bt_batt.get(&oi.id);
                 }
                 // the headset's "Chat" device next to the playing one (the same receiver, else by the names):
-                // chat apps go there (Engine::route_app)
-                let eps: Vec<(String, String)> = com::list_flow(&en, eRender).into_iter().filter(|d| !d.is_virtual).map(|d| (d.id, d.name)).collect();
+                // chat apps go there (Engine::route_app). The devices are listed again only when they changed, or
+                // after 30 s (a missed device notification).
+                let dgen = super::dev_generation();
+                if self.devs.chat_eps.as_ref().is_none_or(|c| c.0 != dgen || c.1.elapsed() >= Duration::from_secs(30)) {
+                    let l = com::list_flow(&en, eRender).into_iter().filter(|d| !d.is_virtual).map(|d| (d.id, d.name)).collect();
+                    self.devs.chat_eps = Some((dgen, Instant::now(), l));
+                }
+                let eps: &[(String, String)] = self.devs.chat_eps.as_ref().map_or(&[], |c| &c.2);
                 let same = |id: &str| cont.is_some() && super::btbatt::endpoint_container(id) == cont;
                 let by_cont = (!ln.contains("chat")).then(|| eps.iter().find(|(id, name)| *id != oi.id && name.to_lowercase().contains("chat") && same(id))).flatten();
-                if let Some((id, name)) = by_cont.or_else(|| super::outprio::chat_endpoint(&eps, &oi.id, &oi.name)) {
+                if let Some((id, name)) = by_cont.or_else(|| super::outprio::chat_endpoint(eps, &oi.id, &oi.name)) {
                     (self.hw_chat, oi.chat) = (id.clone(), name.clone());
                 }
             }
@@ -263,11 +247,48 @@ impl Engine {
         }
     }
 
+    /// (audio thread) Only the volume and mute of the current output, from its watched volume control; the
+    /// whole refresh_out when that control is not the current output's.
+    pub(crate) fn refresh_out_vol(&mut self) {
+        let read = self.out_vol.as_ref().and_then(|(id, epv, _)| unsafe {
+            let (vol, mute) = (epv.GetMasterVolumeLevelScalar().ok()?, epv.GetMute().ok()?);
+            Some((id.clone(), (vol * 100.0).round() as i32, mute.as_bool()))
+        });
+        let Some((id, vol, mute)) = read else { return self.refresh_out() };
+        let changed = {
+            let mut sh = shared();
+            if sh.out.id != id {
+                None
+            } else {
+                let ch = sh.out.vol != vol || sh.out.mute != mute;
+                (sh.out.vol, sh.out.mute) = (vol, mute);
+                Some(ch)
+            }
+        };
+        match changed {
+            None => self.refresh_out(),
+            Some(true) => server::notify_subs(),
+            Some(false) => {}
+        }
+    }
+
+    /// (audio thread) The volume watch is dropped: refresh_out registers it anew (the devices changed — the
+    /// control may be dead although the id is the same).
+    pub(super) fn drop_out_vol(&mut self) {
+        if let Some((_, old, cb)) = self.out_vol.take() {
+            let _ = unsafe { old.UnregisterControlChangeNotify(&cb) };
+        }
+    }
+
     /// (audio thread) Subscribe to device notifications (and again when the enumerator was recreated).
     pub(super) fn watch_devices(&mut self) {
         let Some(en) = self.en.get().cloned() else { return };
         if self.devs.registered.as_ref() == Some(&en) {
             return;
+        }
+        // the enumerator was recreated: the old one would keep sending the same notifications
+        if let (Some(old), Some(obj)) = (self.devs.registered.take(), self.devs.notify.as_ref()) {
+            let _ = unsafe { old.UnregisterEndpointNotificationCallback(obj) };
         }
         let obj = self.devs.notify.get_or_insert_with(|| DevNotify.into()).clone();
         if let Err(e) = unsafe { en.RegisterEndpointNotificationCallback(&obj) } {
@@ -285,7 +306,10 @@ impl Engine {
             devs.iter()
                 .filter_map(|d| {
                     let id = com::device_id(d);
-                    (!id.is_empty()).then(|| OutEp { id, name: com::friendly_name(d), state: com::device_state(d) })
+                    (!id.is_empty()).then(|| {
+                        let name = com::friendly_name(d);
+                        OutEp { virt: com::is_virtual_dev(d, &id, &name), id, name, state: com::device_state(d) }
+                    })
                 })
                 .collect(),
         )
@@ -296,8 +320,7 @@ impl Engine {
     /// output again — only when it is still the one set here.
     fn sync_comm(&mut self, out_id: &str) {
         let Some(en) = self.en.get().cloned() else { return };
-        let c = config::get();
-        let want = if c.chat_to_hs && !self.hw_chat.is_empty() && crate::devices::hardware_chatmix() { self.hw_chat.clone() } else { String::new() };
+        let want = if config::with(|c| c.chat_to_hs) && !self.hw_chat.is_empty() && crate::devices::hardware_chatmix() { self.hw_chat.clone() } else { String::new() };
         let cur = com::default_role_id(&en, eRender, eCommunications);
         if !want.is_empty() {
             if cur != want && com::set_default_roles(&want, &[2]) {
@@ -318,10 +341,12 @@ impl Engine {
         let started = *self.devs.started.get_or_insert_with(Instant::now);
         let Some(eps) = self.list_outputs() else { return };
         let Some(en) = self.en.get().cloned() else { return };
-        let c = config::get();
         let def = com::default_id(&en, eRender);
-        let (order, changed) = merge_out_order(&c.out_devs, &eps, &[c.prev_out.clone(), def.clone()]);
-        if changed || !c.prev_out.is_empty() {
+        let (order, changed, had_prev, auto_switch, out_on_lost, out_on_new) = config::with(|c| {
+            let (order, changed) = merge_out_order(&c.out_devs, &eps, &[c.prev_out.clone(), def.clone()]);
+            (order, changed, !c.prev_out.is_empty(), c.auto_switch, c.out_on_lost, c.out_on_new.clone())
+        });
+        if changed || had_prev {
             let o = order.clone();
             config::set(|c| {
                 c.out_devs = o;
@@ -365,7 +390,9 @@ impl Engine {
                     Some(e) if off_at(&e.id, &e.name) && !(kept && is_our_headset(&e.id, &e.name)) => "hsoff",
                     Some(_) => "on",
                 };
-                OutDevJson { id: d.id.clone(), name: d.name.clone(), state: state.into(), default: d.id == def, is_virtual: super::outprio::is_virtual_name(&d.name) }
+                // a device Windows no longer has: by the name alone
+                let is_virtual = eps.iter().find(|e| e.id == d.id).map_or_else(|| is_virtual_name(&d.name), |e| e.virt);
+                OutDevJson { id: d.id.clone(), name: d.name.clone(), state: state.into(), default: d.id == def, is_virtual }
             })
             .collect();
         let same = {
@@ -386,7 +413,7 @@ impl Engine {
         let fresh = (!self.devs.on.is_empty()).then(|| list.iter().find(|d| d.state == "on" && !d.is_virtual && !self.devs.on.contains(&d.id)).map(|d| d.id.clone())).flatten();
         self.devs.on = now_on;
         // switching: while the app just started, the headset state is unknown yet — wait
-        if !c.auto_switch || started.elapsed().as_secs_f64() < 4.0 {
+        if !auto_switch || started.elapsed().as_secs_f64() < 4.0 {
             return;
         }
         let top = out_top(&list);
@@ -401,10 +428,10 @@ impl Engine {
         let pick = if force {
             top.clone()
         } else if gone {
-            if c.out_on_lost { top.clone() } else { String::new() }
-        } else if let Some(f) = fresh.filter(|_| c.out_on_new == "always") {
+            if out_on_lost { top.clone() } else { String::new() }
+        } else if let Some(f) = fresh.filter(|_| out_on_new == "always") {
             f
-        } else if c.out_on_new == "order" && top != self.devs.top {
+        } else if out_on_new == "order" && top != self.devs.top {
             top.clone()
         } else {
             String::new()

@@ -48,6 +48,8 @@ const IDS: [(i32, &str); 7] =
 thread_local! {
     /// What is registered now (UI thread).
     static REG: RefCell<HashMap<i32, Hotkey>> = RefCell::new(HashMap::new());
+    /// The combination that failed and is logged already, by id (logged again only for another one).
+    static LOGGED: RefCell<HashMap<i32, Hotkey>> = RefCell::new(HashMap::new());
 }
 
 /// Taken by another app.
@@ -60,6 +62,7 @@ pub static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// (UI thread) Picking starts or ends; it also ends by itself after a while (the window may be gone).
 pub fn capture(on: bool) {
     CAPTURING.store(on, Ordering::Relaxed);
+    crate::mic::ptt_reset();
     let hwnd = util::main_hwnd();
     if on {
         unregister_all();
@@ -135,11 +138,15 @@ pub fn register(id: i32, name: &str, h: Hotkey, flags: u32) -> bool {
     }
     let ok = unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS((h.modifiers & 0xF) | flags), h.vk) }.is_ok();
     if !ok {
-        logf!("failed to register hotkey {name} (mod {}, vk {:#x}) — already in use?", h.modifiers, h.vk);
+        // tried again on every change of the settings: logged once per combination
+        if LOGGED.with(|l| l.borrow_mut().insert(id, h)) != Some(h) {
+            logf!("failed to register hotkey {name} (mod {}, vk {:#x}) — already in use?", h.modifiers, h.vk);
+        }
         set_fail(name, true);
         return false;
     }
     REG.with(|r| r.borrow_mut().insert(id, h));
+    LOGGED.with(|l| l.borrow_mut().remove(&id));
     set_fail(name, false);
     true
 }
@@ -154,11 +161,30 @@ pub fn unregister(id: i32, name: &str) {
     set_fail(name, false);
 }
 
-/// (UI thread) Balance hotkeys; the microphone one is in mic::apply_hotkeys.
+/// (UI thread) Balance hotkeys; the microphone one is in mic::apply_hotkeys (called after this).
 pub fn apply() {
-    let c = config::get();
-    for (id, name) in IDS {
-        register(id, name, hotkey_of(&c, name), 0);
+    if CAPTURING.load(Ordering::Relaxed) {
+        return; // registered again when picking ends
+    }
+    let (want, mic) = config::with(|c| (IDS.map(|(id, name)| (id, name, hotkey_of(c, name))), c.mic_hotkey.then(|| hotkey_of(c, "mic"))));
+    // every combination that changes is freed first: two actions may swap theirs (an imported backup), and our
+    // own other id would still hold the one wanted
+    let changed: Vec<i32> = REG.with(|r| {
+        let r = r.borrow();
+        let mut ids: Vec<i32> = want.iter().filter(|(id, _, h)| r.get(id).is_some_and(|old| old != h)).map(|(id, _, _)| *id).collect();
+        if r.get(&HK_MIC).is_some_and(|old| Some(*old) != mic) {
+            ids.push(HK_MIC);
+        }
+        ids
+    });
+    for id in changed {
+        unsafe {
+            let _ = UnregisterHotKey(Some(util::main_hwnd()), id);
+        }
+        REG.with(|r| r.borrow_mut().remove(&id));
+    }
+    for (id, name, h) in want {
+        register(id, name, h, 0);
     }
 }
 

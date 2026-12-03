@@ -9,7 +9,11 @@
 
 use std::{
     path::PathBuf,
-    sync::{Mutex, atomic::Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -130,22 +134,43 @@ fn data_dir() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(shared::DIR))
 }
 
+/// The items of live.bin, read at most every 2 s. The module rewrites the file in place: an empty or
+/// cut read keeps the last good items (their ticks still age out).
+fn live_items() -> Vec<(u64, u32)> {
+    static C: Mutex<Option<(Instant, Vec<(u64, u32)>)>> = Mutex::new(None);
+    let mut c = C.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, v)) = c.as_ref()
+        && t.elapsed() < Duration::from_secs(2)
+    {
+        return v.clone();
+    }
+    let v = match data_dir().and_then(|d| std::fs::read(d.join(shared::LIVE)).ok()) {
+        Some(b) if !b.is_empty() && b.len() % shared::LIVE_ITEM == 0 => shared::decode_live(&b),
+        _ => c.as_ref().map(|x| x.1.clone()).unwrap_or_default(),
+    };
+    *c = Some((Instant::now(), v.clone()));
+    v
+}
+
 /// The module processed sound of this device within the last few seconds (it writes live.bin every
 /// 2 s while it does).
 pub fn live_on(id: &str) -> bool {
     let Some(g) = guid_of(id) else { return false };
     let key = shared::key_of(&shared::guid_field(g));
-    let Some(b) = data_dir().and_then(|d| std::fs::read(d.join(shared::LIVE)).ok()) else { return false };
     let now = unsafe { GetTickCount() };
-    shared::decode_live(&b).iter().any(|(k, t)| *k == key && now.wrapping_sub(*t) < 5000)
+    live_items().iter().any(|(k, t)| *k == key && now.wrapping_sub(*t) < 5000)
 }
 
+/// The newest sync run that got to curves.bin (runs on threads may finish out of order).
+static CURVES_RUN: AtomicU64 = AtomicU64::new(0);
+
 /// Writes curves.bin when it changed: a temporary file renamed over it, so the module never reads half.
-fn write_curves(entries: &[Entry], level: u32) {
+/// `run` — the sync run: an older one than the last that got here writes nothing.
+fn write_curves(entries: &[Entry], level: u32, run: u64) {
     static LAST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     let b = shared::encode_curves(entries, level);
     let Ok(mut last) = LAST.lock() else { return };
-    if *last == b {
+    if CURVES_RUN.fetch_max(run, Ordering::AcqRel) > run || *last == b {
         return;
     }
     let Some(dir) = data_dir().filter(|d| d.is_dir()) else { return };
@@ -226,19 +251,43 @@ fn module_old() -> bool {
 /// The install or removal in progress: the operation and the device name.
 static BUSY: Mutex<Option<(&'static str, String)>> = Mutex::new(None);
 
+/// Grows when an install or removal ends (the registry changed).
+static MOD_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The registry part of the state: the output device, devices, settings and installs it was read for.
+struct RegState {
+    key: (String, u64, u64, u64),
+    at: Instant,
+    inst: bool,
+    free: bool,
+    sysfx: bool,
+    all_devs: u32,
+    on_devs: u32,
+}
+
 pub fn status(out_id: &str, out_name: &str) -> ModStatus {
+    static CACHE: Mutex<Option<RegState>> = Mutex::new(None);
     let (busy, busy_name) = BUSY.lock().ok().and_then(|b| b.clone()).map(|(op, n)| (op.to_string(), n)).unwrap_or_default();
-    let (mut all_devs, mut on_devs) = (0, 0);
-    for d in crate::audio::outs_state().iter().filter(|d| !d.is_virtual && (d.state == "on" || d.state == "hsoff")) {
-        if installed_on(&d.id) {
-            on_devs += 1;
-            all_devs += 1;
-        } else if free_on(&d.id) {
-            all_devs += 1;
+    // the registry is read again when devices, settings or installs change, and at least every 10 s
+    let key = (out_id.to_string(), crate::audio::dev_generation(), crate::config::generation(), MOD_GEN.load(Ordering::Acquire));
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.as_ref().is_some_and(|r| r.key == key && r.at.elapsed() < Duration::from_secs(10)) {
+        let (mut all_devs, mut on_devs) = (0, 0);
+        for d in crate::audio::outs_state().iter().filter(|d| !d.is_virtual && (d.state == "on" || d.state == "hsoff")) {
+            if installed_on(&d.id) {
+                on_devs += 1;
+                all_devs += 1;
+            } else if free_on(&d.id) {
+                all_devs += 1;
+            }
         }
+        *c = Some(RegState { key, at: Instant::now(), inst: installed_on(out_id), free: free_on(out_id), sysfx: apo::sysfx_off(out_id), all_devs, on_devs });
     }
+    let Some(r) = c.as_ref() else { return ModStatus::default() };
+    let (inst, free, sysfx, all_devs, on_devs) = (r.inst, r.free, r.sysfx, r.all_devs, r.on_devs);
+    drop(c);
     let old = on_devs > 0 && module_old();
-    ModStatus { inst: installed_on(out_id), live: live_on(out_id), free: free_on(out_id), sysfx: apo::sysfx_off(out_id), hs: apo::is_hw_headset(out_name), busy, busy_name, all_devs, on_devs, old }
+    ModStatus { inst, live: live_on(out_id), free, sysfx, hs: apo::is_hw_headset(out_name), busy, busy_name, all_devs, on_devs, old }
 }
 
 /// The module applies the "everything" curve on this device.
@@ -249,10 +298,14 @@ pub fn applies_on(c: &Config, id: &str, name: &str) -> bool {
 /// Writes the curves of the devices that have the module (on a thread: the device list comes from the
 /// audio thread).
 pub fn sync(c: &Config) {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::AcqRel) + 1;
     let c = c.clone();
     std::thread::spawn(move || {
         let devs: Vec<(String, String)> = crate::audio::list_devices().0.into_iter().filter(|d| installed_on(&d.id)).map(|d| (d.id, d.name)).collect();
         if devs.is_empty() {
+            // an older run still on its way writes nothing after this one
+            CURVES_RUN.fetch_max(run, Ordering::AcqRel);
             return;
         }
         let level = match c.loudness.as_str() {
@@ -281,7 +334,7 @@ pub fn sync(c: &Config) {
             }
             entries.push(e);
         }
-        write_curves(&entries, level);
+        write_curves(&entries, level, run);
     });
 }
 
@@ -433,6 +486,10 @@ fn write_wrap_file() {
 
 /// Takes the module off a device and puts back what it changed (no restart).
 fn take_off(guid: &str) {
+    // only an existing device key: nothing is created for an unknown GUID
+    if util::reg_open_hklm64(&fx_key(guid)).is_none() {
+        return;
+    }
     let Some(k) = util::reg_create_hklm64(&fx_key(guid)) else { return };
     let o = util::reg_create_hklm64(OUR_KEY);
     let note = |what: &str| o.as_ref().and_then(|o| o.string(&note_name(what, guid)));
@@ -475,16 +532,23 @@ fn take_off(guid: &str) {
     forget("Added");
 }
 
-/// (after installing) What the engine did: whether audiodg has the module loaded and the device's
-/// effect values, into %ProgramData%\Arcmix\diag.txt for the app's log. Read-only.
-fn write_diag(guid: &str, place: &str) {
+/// (after installing) What the engine did: whether audiodg has the module loaded and the effect values of
+/// each device, into %ProgramData%\Arcmix\diag.txt for the app's log. Read-only.
+fn write_diag(done: &[(&str, String)]) {
     let Some(dir) = data_dir() else { return };
     std::thread::sleep(std::time::Duration::from_secs(6)); // a stream starts again after the restart
     let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).creation_flags_no_window().output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let modules = run("tasklist", &["/m", "/fi", "imagename eq audiodg.exe", "/fo", "list"]);
     let ours: Vec<&str> = modules.lines().filter(|l| l.to_ascii_lowercase().contains("arcmix")).collect();
-    let fx = run("reg", &["query", &format!(r"HKLM\{MMDEV}{guid}\FxProperties")]);
-    let text = format!("audiodg modules with \"arcmix\": {}\r\nplacement: {place}\r\n\r\n{modules}\r\n{fx}", if ours.is_empty() { "none".to_string() } else { ours.join(", ") });
+    let mut text = format!("audiodg modules with \"arcmix\": {}\r\n", if ours.is_empty() { "none".to_string() } else { ours.join(", ") });
+    for (guid, place) in done {
+        text.push_str(&format!("{guid} placement: {place}\r\n"));
+    }
+    text.push_str(&format!("\r\n{modules}\r\n"));
+    for (guid, _) in done {
+        text.push_str(&run("reg", &["query", &format!(r"HKLM\{MMDEV}{guid}\FxProperties")]));
+        text.push_str("\r\n");
+    }
     let _ = std::fs::write(dir.join("diag.txt"), text);
 }
 
@@ -518,11 +582,43 @@ fn clean_old_dlls() {
 
 /// Restarts the Windows audio services so the device picks the change up (sound stops for a second).
 /// The endpoint builder caches the effect properties of devices: it restarts as well.
+/// Services that depend on them and were running ("/y" stops them too) start again afterwards.
 fn restart_audio() {
+    let deps = running_dependents();
     let steps: [&[&str]; 4] = [&["stop", "audiosrv", "/y"], &["stop", "AudioEndpointBuilder", "/y"], &["start", "AudioEndpointBuilder"], &["start", "audiosrv"]];
     for args in steps {
         let _ = std::process::Command::new("net").args(args).creation_flags_no_window().status();
     }
+    // the list is in reverse start order
+    for d in deps.iter().rev() {
+        let _ = std::process::Command::new("sc").args(["start", d.as_str()]).creation_flags_no_window().status();
+    }
+}
+
+/// The running services that depend (directly or not) on the audio services, besides those two;
+/// from `sc enumdepend` (its field names are not localised; state 4 — running).
+fn running_dependents() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for svc in ["AudioEndpointBuilder", "audiosrv"] {
+        let Ok(o) = std::process::Command::new("sc").args(["enumdepend", svc, "65536"]).creation_flags_no_window().output() else { continue };
+        let text = String::from_utf8_lossy(&o.stdout);
+        let mut name: Option<String> = None;
+        for l in text.lines() {
+            let l = l.trim();
+            if let Some(n) = l.strip_prefix("SERVICE_NAME:") {
+                name = Some(n.trim().to_string());
+            } else if let Some(s) = l.strip_prefix("STATE")
+                && let Some(n) = name.take()
+                && s.trim_start().trim_start_matches(':').trim_start().starts_with('4')
+                && !n.eq_ignore_ascii_case("audiosrv")
+                && !n.eq_ignore_ascii_case("AudioEndpointBuilder")
+                && !out.iter().any(|x| x.eq_ignore_ascii_case(&n))
+            {
+                out.push(n);
+            }
+        }
+    }
+    out
 }
 
 trait NoWindow {
@@ -547,7 +643,7 @@ pub fn elevated(op: &str, guids: &str) -> i32 {
         return 0;
     }
     let gs: Vec<&str> = guids.split(',').collect();
-    if !gs.iter().all(|g| g.starts_with('{') && g.ends_with('}') && g.len() == 38) {
+    if !gs.iter().all(|g| valid_guid(g)) {
         return 2;
     }
     match op {
@@ -572,16 +668,17 @@ pub fn elevated(op: &str, guids: &str) -> i32 {
                     Err(_) => {}
                 }
             }
-            if !done.is_empty() {
+            if done.is_empty() {
+                // nothing went on: the protection goes back unless the module or Equalizer APO is elsewhere
+                restore_protection();
+            } else {
                 // the module logs errors only: what the test builds wrote before goes
                 if let Some(d) = data_dir() {
                     let _ = std::fs::remove_file(d.join("apo.log"));
                 }
                 restart_audio();
                 clean_old_dlls();
-                for (g, place) in done {
-                    write_diag(g, &place);
-                }
+                write_diag(&done);
             }
             code
         }
@@ -599,10 +696,19 @@ pub fn elevated(op: &str, guids: &str) -> i32 {
     }
 }
 
+/// "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}": the only form of a device argument of the elevated copy.
+fn valid_guid(g: &str) -> bool {
+    g.len() == 38 && g.is_ascii() && g.starts_with('{') && g.ends_with('}') && g[1..37].bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) && windows::core::GUID::try_from(&g[1..37]).is_ok()
+}
+
 /// (the elevated copy) Puts the module into one device's effect keys; the placement for the diagnostics.
 fn install_on(guid: &str) -> Result<String, i32> {
     if apo::active_on(&format!("x.{guid}")) {
         return Err(10);
+    }
+    // only a present output device: no keys are made for an unknown GUID
+    if util::reg_open_hklm64(&format!("{MMDEV}{guid}")).is_none() {
+        return Err(5);
     }
     // an earlier placement (another build, another model) is undone first
     take_off(guid);
@@ -646,7 +752,7 @@ fn install_on(guid: &str) -> Result<String, i32> {
 
 /// The output devices the module can still go on: physical, present, without it and without Equalizer APO.
 fn missing_on(outs: &[(String, String)]) -> Vec<(String, String)> {
-    outs.iter().filter(|(id, name)| !crate::audio::outprio::is_virtual_name(name) && guid_of(id).is_some() && !installed_on(id) && free_on(id)).cloned().collect()
+    outs.iter().filter(|(id, name)| !crate::audio::com::is_virtual_id(id, name) && guid_of(id).is_some() && !installed_on(id) && free_on(id)).cloned().collect()
 }
 
 /// (audio thread, with every device list) EQ Windows works everywhere by itself: the module goes on the
@@ -654,11 +760,13 @@ fn missing_on(outs: &[(String, String)]) -> Vec<(String, String)> {
 /// chosen in the introduction; not before it is passed). A device asked about once is not asked again —
 /// "Install" in the window stays for it.
 pub fn auto_install(outs: &[(String, String)]) {
-    let c = crate::config::get();
-    if !c.apo_auto || !c.onboarded || BUSY.lock().is_ok_and(|b| b.is_some()) {
+    // the settings are read without a copy, and devices asked about are left out before any registry read
+    let fresh: Option<Vec<(String, String)>> = crate::config::with(|c| (c.apo_auto && c.onboarded).then(|| outs.iter().filter(|(id, _)| !c.apo_asked.contains(id)).cloned().collect()));
+    let Some(fresh) = fresh.filter(|f| !f.is_empty()) else { return };
+    if BUSY.lock().is_ok_and(|b| b.is_some()) {
         return;
     }
-    let want: Vec<(String, String)> = missing_on(outs).into_iter().filter(|(id, _)| !c.apo_asked.contains(id)).collect();
+    let want = missing_on(&fresh);
     if want.is_empty() {
         return;
     }
@@ -725,6 +833,7 @@ fn run_on(op: &'static str, devs: Vec<(String, String)>) {
     let r = apo::run_elevated(&exe.to_string_lossy(), &format!("--apomod {op} {}", gs.join(",")));
     logf!("apomod: {op} on {}: {r:?}", gs.join(","));
     std::thread::sleep(std::time::Duration::from_millis(1500));
+    MOD_GEN.fetch_add(1, Ordering::AcqRel);
     sync(&crate::config::get());
     if let Ok(mut b) = BUSY.lock() {
         *b = None;

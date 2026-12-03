@@ -135,15 +135,9 @@ html.kb .sl:focus-visible .sl-th{box-shadow:0 0 0 3px var(--s1),0 0 0 5px var(--
 .xf-slot{position:absolute;left:4px;right:4px;top:15px;height:6px;border-radius:3px;background:var(--sd);box-shadow:inset 0 1px 2px rgba(0,0,0,.45)}
 .xf-tk{position:absolute;top:33px;width:2px;height:4px;margin-left:-1px;border-radius:1px;background:var(--ol);opacity:.55}
 .xf-tk.c{height:7px;top:31px;opacity:.9}
-.xf-cap{display:none!important;position:absolute;top:7px;width:22px;height:22px;margin-left:-11px;border-radius:11px;background:var(--on);box-shadow:0 2px 8px rgba(0,0,0,.35);transition:box-shadow .3s,transform .25s var(--soft)}
-.xf:hover .xf-cap{transform:scale(1.08)}
-.xf-cap.bal{box-shadow:0 2px 8px rgba(0,0,0,.35),0 0 12px 3px color-mix(in srgb,var(--on) 35%,transparent)}
-.xf.anim .xf-cap{transition:left .38s var(--ease),box-shadow .3s,transform .25s var(--soft)}
-html.kb .xf:focus-visible .xf-cap{outline:2px solid var(--g);outline-offset:2px}
 
 /* мікрофон на головній */
 .mic{padding:10px 12px 10px 14px}
-.mrow{display:flex;align-items:center;gap:8px}
 /* a translucent tint: the same look on the window background (header) and on a card (microphone) */
 .papp{font-style:normal;font-size:11px;opacity:.65;margin-left:2px}
 .hwm{font-size:11px;font-weight:600;padding:1px 7px;border-radius:6px;background:var(--cc);color:var(--oc);white-space:nowrap}
@@ -391,7 +385,6 @@ kbd{font-size:10.5px;font-weight:500;min-width:0;height:18px;padding:0 5px;borde
 .dsl{display:flex;align-items:center;gap:4px;padding:0 12px 10px 46px}
 .dsl .sl{margin:0}
 .val{min-width:30px;text-align:right;font-size:12px;color:var(--ol);font-variant-numeric:tabular-nums}
-.dsep{height:1px;background:var(--line);margin:2px 12px 0}
 .devs .lvl{height:3px;margin:-4px 46px 12px 46px;background:color-mix(in srgb,var(--on) 6%,transparent)}
 .hwm{background:color-mix(in srgb,var(--red) 14%,transparent);color:var(--red)}
 #xbatt:empty,#heroSub:empty,#connLbl:empty{display:none}
@@ -533,7 +526,6 @@ kbd{font-size:10.5px;font-weight:500;min-width:0;height:18px;padding:0 5px;borde
 .tin:focus{box-shadow:inset 0 0 0 1.5px var(--g)}
 .pop,.pal-box,.drag{border-color:transparent}
 /* fewer lines: the blocks stand apart by their fill; the hairlines inside cards are gone */
-.dsep{background:transparent;margin-top:4px}
 .applist .ar+.ar,.ar+.ar{border-top-color:transparent}
 /* quick tiles (1.0.18): the 1.0.15 layout — icon and name above, the state and a settings button below;
    an enabled tile fills with the theme colour */
@@ -574,10 +566,8 @@ html[data-corn=sharp] .pop .it,html[data-corn=sharp] .pal-i,html[data-corn=sharp
 .prow{width:100%;text-align:left;cursor:pointer}
 .prow>svg{color:var(--ol);flex:none}
 /* the microphone chain: the stages top to bottom as the sound goes; the movable ones by their grip */
-.chain{border-radius:12px;background:var(--s);border:1px solid var(--line)}
 .stg{padding:0 12px 8px}
-.stg+.stg,#stages>.stg+.stg,#stages+.stg{border-top:1px solid var(--line)}
-#stages{border-top:1px solid var(--line)}
+.stg+.stg{border-top:1px solid var(--line)}
 .stg-h{display:flex;align-items:center;gap:10px;min-height:44px}
 .stg-h .grow{flex:1;min-width:0}
 .stg.fix .stg-h{color:var(--ov)}
@@ -612,9 +602,8 @@ html[data-corn=sharp] .pop .it,html[data-corn=sharp] .pal-i,html[data-corn=sharp
 /* a page head stays on top while its page scrolls */
 .phead{position:sticky;top:-12px;z-index:6;background:var(--s);margin:-12px -12px -2px;padding:8px 12px 4px 4px}
 /* corners (1.1.7): one radius per kind of element, round or sharp alike */
-.chain{border-radius:10px}
 html[data-corn=sharp] .card,html[data-corn=sharp] .qt,html[data-corn=sharp] .vu-dock,html[data-corn=sharp] .pop,
-html[data-corn=sharp] .pal-box,html[data-corn=sharp] .chain,html[data-corn=sharp] .applist{border-radius:4px}
+html[data-corn=sharp] .pal-box,html[data-corn=sharp] .applist{border-radius:4px}
 html[data-corn=sharp] .od,html[data-corn=sharp] .slot,html[data-corn=sharp] .qt .go,html[data-corn=sharp] .pback,html[data-corn=sharp] .ib,
 html[data-corn=sharp] .prow,html[data-corn=sharp] .xf:focus-visible{border-radius:3px}
 html[data-corn=sharp] .od .dh,html[data-corn=sharp] .od .dn,html[data-corn=sharp] .slot i{border-radius:2px}
@@ -659,7 +648,6 @@ html[data-corn=sharp] .who{border-radius:4px}
 .lvlrow{display:flex;align-items:center;gap:8px;margin:-6px 36px 10px 50px}
 .devs .lvlrow .lvl{flex:1;margin:0}
 /* the settings list: groups under labels, a value before "›" */
-.glab{margin:6px 4px -6px}
 .glist .prow{min-height:46px;gap:10px}
 .glist .prow .grow>div:first-child{font-size:14px;font-weight:500}
 .glist .prow .ri{width:28px;height:28px;border-radius:8px}

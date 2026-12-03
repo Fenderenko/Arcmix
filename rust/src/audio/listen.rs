@@ -111,7 +111,9 @@ impl Engine {
                 .map(|c| c.id.clone())
                 .unwrap_or_default();
             let l = &mut self.listen;
-            if cap != l.cap || want != l.out {
+            // devices changed: activated anew even with the same id (the old manager is dead after the audio
+            // service restarted)
+            if cap != l.cap || want != l.out || resolve {
                 l.stop();
                 l.out = want.clone();
                 l.cap = cap.clone();
@@ -126,15 +128,19 @@ impl Engine {
                 }
             }
         }
-        let who = self.listen.scan();
-        // the recording end not found: nothing to watch — the processing keeps running
-        let st = if self.listen.mgr.is_none() || who.is_some() { 2 } else { 1 };
+        let scan = self.listen.scan();
+        if scan.is_err() {
+            self.listen.stop(); // the session list unreadable: the manager is activated anew on the next look
+        }
+        // the recording end not found or its sessions unknown: the processing keeps running
+        let st = if self.listen.mgr.is_none() || scan.as_ref().is_ok_and(|w| w.is_some()) { 2 } else { 1 };
         let old = STATE.swap(st, Ordering::Relaxed);
         if old != st {
-            match &who {
-                Some(w) => logf!("mic processing: {w} records from the cable"),
-                None if st == 1 => logf!("mic processing: nobody records from the cable — asleep"),
-                None => logf!("mic processing: the cable's recording end not found — no sleep"),
+            match &scan {
+                Ok(Some(w)) => logf!("mic processing: {w} records from the cable"),
+                Ok(None) if st == 1 => logf!("mic processing: nobody records from the cable — asleep"),
+                Err(e) => logf!("mic processing: the cable's sessions not readable ({e}) — no sleep"),
+                Ok(None) => logf!("mic processing: the cable's recording end not found — no sleep"),
             }
             crate::router::wake();
         }
@@ -143,14 +149,14 @@ impl Engine {
 
 impl Listen {
     /// The cable's recording sessions: the events go on the new ones; the app of the first active one
-    /// (not this app).
-    fn scan(&mut self) -> Option<String> {
-        let mgr = self.mgr.clone()?;
+    /// (not this app). Ok(None) also with no manager; Err — the session list could not be read.
+    fn scan(&mut self) -> windows::core::Result<Option<String>> {
+        let Some(mgr) = self.mgr.clone() else { return Ok(None) };
         let ev = self.events.get_or_insert_with(|| SessEvents.into()).clone();
         let mut seen = HashSet::new();
         let mut pid_on = 0;
         unsafe {
-            let se = mgr.GetSessionEnumerator().ok()?;
+            let se = mgr.GetSessionEnumerator()?;
             for i in 0..se.GetCount().unwrap_or(0) {
                 let Ok(ctl) = se.GetSession(i) else { continue };
                 let Ok(c2) = ctl.cast::<IAudioSessionControl2>() else { continue };
@@ -174,10 +180,10 @@ impl Listen {
                 keep
             });
         }
-        (pid_on != 0).then(|| {
+        Ok((pid_on != 0).then(|| {
             let exe = appinfo::app_of(&util::exe_path_of(pid_on));
             if exe.is_empty() { format!("pid {pid_on}") } else { exe }
-        })
+        }))
     }
 }
 

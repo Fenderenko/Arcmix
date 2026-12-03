@@ -14,9 +14,12 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{LPARAM, LRESULT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT},
-        UI::WindowsAndMessaging::{CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, KillTimer, PostMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL},
+        UI::{
+            Input::KeyboardAndMouse::GetAsyncKeyState,
+            WindowsAndMessaging::{CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, KillTimer, PostMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL},
+        },
     },
     core::PCWSTR,
 };
@@ -26,6 +29,10 @@ use crate::{TIMER_PTT, WM_PTT, audio, config, hotkeys, i18n::t, logf, osd, tray,
 static PTT_ON: AtomicBool = AtomicBool::new(false);
 static PTT_KEY: AtomicI32 = AtomicI32::new(0);
 static PTT_HELD: AtomicBool = AtomicBool::new(false);
+
+/// While talking, the push-to-talk key is checked on this timer (its own TIMERPROC, not the window's): a release
+/// the hooks never saw (the secure desktop, UAC, picking a hotkey) does not leave the microphone open.
+const TIMER_PTT_CHECK: usize = 0x7F01;
 
 thread_local! {
     /// (UI thread) talking with push-to-talk right now; push-to-talk was on last time
@@ -99,16 +106,19 @@ fn play(snd: &'static [u8]) {
 
 /// (UI thread) The mute hotkey and push-to-talk mode from the settings.
 pub fn apply_hotkeys() {
-    let c = config::get();
-    if c.mic_hotkey {
-        hotkeys::register(hotkeys::HK_MIC, "mic", hotkeys::hotkey_of(&c, "mic"), 0x4000); // no autorepeat
+    let (mic_hotkey, mic_hk, ptt, ptt_key) = config::with(|c| (c.mic_hotkey, hotkeys::hotkey_of(c, "mic"), c.ptt, c.ptt_key));
+    if mic_hotkey {
+        hotkeys::register(hotkeys::HK_MIC, "mic", mic_hk, 0x4000); // no autorepeat
     } else {
         hotkeys::unregister(hotkeys::HK_MIC, "mic");
     }
-    PTT_KEY.store(c.ptt_key, Ordering::Relaxed);
-    let on = c.ptt && c.ptt_key > 0;
-    PTT_ON.store(on, Ordering::Relaxed);
-    let want_kb = on && c.ptt_key > 6; // 1–6 — mouse buttons (the mouse hook catches them)
+    let on = ptt && ptt_key > 0;
+    let key_was = PTT_KEY.swap(ptt_key, Ordering::Relaxed);
+    let on_was = PTT_ON.swap(on, Ordering::Relaxed);
+    if key_was != ptt_key || on_was != on {
+        PTT_HELD.store(false, Ordering::Release); // a press of the old key is not waited for
+    }
+    let want_kb = on && ptt_key > 6; // 1–6 — mouse buttons (the mouse hook catches them)
     let hook = KB_HOOK.with(|h| h.get());
     if want_kb && hook == 0 {
         match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), None, 0) } {
@@ -125,6 +135,7 @@ pub fn apply_hotkeys() {
     if on != WAS_ON.with(|w| w.get()) {
         WAS_ON.with(|w| w.set(on));
         TALKING.with(|x| x.set(false));
+        stop_check();
         audio::set_mic_mute(on); // push-to-talk switched on — the mic is silent until the key is pressed
         tray::update(false);
     }
@@ -215,11 +226,39 @@ pub fn on_ptt(down: bool) {
             play(&SND_UNMUTE);
             tray::update(false);
         }
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_PTT_CHECK, 250, Some(ptt_check));
+        }
         return;
     }
     unsafe {
         SetTimer(Some(hwnd), TIMER_PTT, 180, None);
     }
+}
+
+/// (UI thread, while talking) The key is not down any more though no release came: released as usual.
+unsafe extern "system" fn ptt_check(_: HWND, _: u32, _: usize, _: u32) {
+    util::safely("push-to-talk", || {
+        let k = PTT_KEY.load(Ordering::Relaxed);
+        // 4–6 are VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2: the mouse buttons are checked the same way
+        let down = k > 0 && (unsafe { GetAsyncKeyState(k) } as u16 & 0x8000) != 0;
+        if !down {
+            stop_check();
+            PTT_HELD.store(false, Ordering::Release);
+            on_ptt(false);
+        }
+    });
+}
+
+fn stop_check() {
+    unsafe {
+        let _ = KillTimer(Some(util::main_hwnd()), TIMER_PTT_CHECK);
+    }
+}
+
+/// (UI thread) Picking a hotkey starts or ends: the hooks skipped the keys meanwhile, a press is not waited for.
+pub fn ptt_reset() {
+    PTT_HELD.store(false, Ordering::Release);
 }
 
 /// (UI thread) The release delay passed — the microphone goes silent.
@@ -229,6 +268,7 @@ pub fn ptt_release() {
     }
     if TALKING.with(|x| x.get()) && PTT_ON.load(Ordering::Relaxed) {
         TALKING.with(|x| x.set(false));
+        stop_check();
         audio::set_mic_mute(true);
         play(&SND_MUTE);
         tray::update(false);

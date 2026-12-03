@@ -594,6 +594,11 @@ pub fn hide() {
     if hwnd.is_invalid() || !vis {
         return;
     }
+    // marked hidden first: SW_HIDE deactivates the window, and that would call hide() again
+    fly(|f| {
+        f.visible = false;
+        f.hidden_at = Some(Instant::now());
+    });
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         if let Some(ctl) = ctl {
@@ -601,10 +606,6 @@ pub fn hide() {
         }
     }
     memory_level(true);
-    fly(|f| {
-        f.visible = false;
-        f.hidden_at = Some(Instant::now());
-    });
     HIDDEN.store(true, Ordering::Relaxed);
     SHOWN.store(false, Ordering::Relaxed);
     crate::router::mic_peak_stop(); // the window mic meter is not visible — release the mic right away
@@ -644,8 +645,16 @@ pub fn watch() {
         return;
     }
     let (vis, has, shown_at, hwnd, recreated, st, creating) = fly(|f| (f.visible, f.ctl.is_some(), f.shown_at, f.hwnd, f.recreated, f.st, f.creating_at));
-    if vis && st == St::Creating && creating.elapsed() >= CREATE_LIMIT {
-        open(); // it makes the window again
+    if vis && st == St::Creating {
+        if creating.elapsed() >= CREATE_LIMIT {
+            open(); // it makes the window again
+        } else {
+            // show() meanwhile replaced the creation timer with its own: the creation limit is kept
+            let left = CREATE_LIMIT.saturating_sub(creating.elapsed()).as_millis() as u32 + 500;
+            unsafe {
+                SetTimer(Some(util::main_hwnd()), TIMER_WATCH, left, None);
+            }
+        }
         return;
     }
     if !vis || !has {
@@ -729,6 +738,18 @@ pub fn reset(hidden: bool) {
 /// The Edge profile of a version that used msedge --app.
 pub fn cleanup_old() {
     let _ = std::fs::remove_dir_all(util::data_dir().join("edge"));
+    // the window cache left in the other settings folder by "settings next to Arcmix.exe": removed once that
+    // folder holds no settings (no copy uses it) and the folder is WebView2's own (EBWebView inside)
+    let other = if util::portable() { Some(util::appdata_base().join(crate::APP_DIR_NAME)) } else { util::exe_dir() };
+    if let Some(other) = other.filter(|d| *d != util::data_dir() && !d.join("config.json").exists()) {
+        let wv = other.join("webview");
+        if wv.join("EBWebView").is_dir() {
+            match std::fs::remove_dir_all(&wv) {
+                Ok(()) => logf!("old window cache removed: {}", wv.display()),
+                Err(e) => logf!("old window cache {}: {e}", wv.display()),
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

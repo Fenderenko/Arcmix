@@ -186,6 +186,13 @@
   }
   function patch(o) { api('/api/cfg', o); }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  // each "%s" of t in turn by the next argument, in one pass: a name with "$&" or "%s" in it stays as it is
+  function fmt(t) { var a = arguments, i = 1; return t.replace(/%s/g, function (m) { return i < a.length ? String(a[i++]) : m; }); }
+  // the meters write a style or a text only when it changes (they draw up to every frame); a style written
+  // here is written only here, or the remembered value would be wrong
+  var WS = {};
+  function wst(id, p, v) { var k = id + '.' + p; if (WS[k] !== v) { WS[k] = v; $(id).style[p] = v; } }
+  function wtx(id, t) { var e = $(id); if (e.textContent !== t) e.textContent = t; }
   // ---------- icons (Lucide, ISC) for card labels and setting rows ----------
   var IC = {
     chev: '<path d="m9 6 6 6-6 6"/>',
@@ -304,9 +311,13 @@
     if (cfg.theme === 'black') return 'dark'; // OLED is dark by definition
     return cfg.mode === 'auto' ? (darkMQ && darkMQ.matches ? 'light' : 'dark') : (cfg.mode === 'light' ? 'light' : 'dark');
   }
-  var uiSent = '';
+  var uiSent = '', themeSig = '';
   function applyTheme(cfg) {
     var mode = modeOf(cfg);
+    // the tokens and the CSS variables anew only when what they come from changes
+    var sig = JSON.stringify([cfg.theme, mode, cfg.customA, cfg.customB, cfg.customS, cfg.customOled, (S && S.win) || null]);
+    if (sig === themeSig) return;
+    themeSig = sig;
     TK = makeTokens(themeOf(cfg), mode);
     var st = document.documentElement.style;
     for (var k in TK) st.setProperty('--' + k, TK[k]);
@@ -329,6 +340,9 @@
     el.setAttribute('aria-valuemin', o.min); el.setAttribute('aria-valuemax', o.max);
     el.innerHTML = '<div class="sl-tr"></div><div class="sl-fi"></div><div class="sl-th"></div>';
     var fi = el.children[1], th = el.children[2], drag = false, v = o.value === undefined ? o.min : o.value, self = { el: el, track: el.children[0] };
+    // values from the app are held back while the user moves the slider and for 1 s after: echoes of
+    // intermediate values would make it jump back; the last one held is applied then (settle)
+    var settleT = 0, pend = null;
     function draw(anim) {
       var p = (v - o.min) / (o.max - o.min) * 100;
       el.classList.toggle('anim', !!anim);
@@ -338,7 +352,9 @@
     function clampv(x) { x = Math.round((x - o.min) / o.step) * o.step + o.min; return Math.max(o.min, Math.min(o.max, +x.toFixed(4))); }
     function setv(x, anim) { x = clampv(x); var ch = x !== v; v = x; draw(anim); if (ch && o.onInput) o.onInput(v); }
     function rel(e) { var r = el.getBoundingClientRect(); return o.min + (e.clientX - r.left) / r.width * (o.max - o.min); }
-    function done() { if (o.onChange) o.onChange(v); }
+    function done() { clearTimeout(settleT); settleT = setTimeout(settle, 1000); if (o.onChange) o.onChange(v); }
+    function apply(x) { x = clampv(x); if (x !== v) { v = x; draw(true); } }
+    function settle() { settleT = 0; var p = pend; pend = null; if (p !== null) apply(p); if (o.onSettle) o.onSettle(v); }
     el.addEventListener('pointerdown', function (e) { if (e.button) return; el.focus({ preventScroll: true }); el.setPointerCapture(e.pointerId); drag = true; setv(rel(e), true); });
     el.addEventListener('pointermove', function (e) { if (drag) setv(rel(e), false); });
     el.addEventListener('pointerup', function () { if (drag) { drag = false; done(); } });
@@ -348,9 +364,14 @@
       var d = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
       if (d) { e.preventDefault(); setv(v + d * (o.key || o.step), true); done(); }
     });
-    self.set = function (x) { if (drag) return; x = clampv(x); if (x !== v) { v = x; draw(true); } };
+    // force: a value the user chose elsewhere (not an echo), applied at once
+    self.set = function (x, force) {
+      if (!force && (drag || settleT)) { pend = x; return; }
+      pend = null; apply(x);
+    };
     self.get = function () { return v; };
-    self.busy = function () { return drag; };
+    // dragged, or changed by the user less than 1 s ago
+    self.busy = function () { return drag || !!settleT; };
     draw(false);
     return self;
   }
@@ -360,6 +381,7 @@
   var VIEWS = ['mix', 'sound', 'micTab', 'settings'];
   function show(v, anchor) {
     var prev = navState();
+    capEnd(); // a key being picked: leaving its page ends that
     inShow = true;
     // the tab's button again, or a jump to a block of its first page: back to that first page
     if (PG[v] && (v === tab || anchor)) setPage(v, '');
@@ -385,6 +407,7 @@
     prof: 'Профілі', duck: 'Автоприглушення гри', 'st-denoise': 'Шумодав', 'st-comp': 'Компресор', 'st-plugins': 'VST-плагіни', 'st-gate': 'Поріг шумодаву', 'st-ceil': 'Межа гучності' };
   function setPage(view, pg) {
     var v = $(view), h = v.querySelector('.phead'), prev = navState();
+    capEnd();
     // leaving the first page for one of its pages: its scroll position comes back on return
     var back = !pg && !!PG[view];
     if (!PG[view] && pg) SCR[view] = v.scrollTop;
@@ -459,7 +482,18 @@
   document.querySelectorAll('[data-url]').forEach(function (b) { b.onclick = function () { api('/api/open', { url: b.dataset.url }); }; });
 
   // ---------- баланс гра / чат ----------
-  var pos = 0, dragging = false, lastSend = 0, xf = $('xf'), cap = $('xfCap');
+  var pos = 0, dragging = false, lastSend = 0, xf = $('xf');
+  // as in Slider: the app's position is held back while the user moves the balance and for 1 s after
+  var posT = 0, posPend = null;
+  function posLocal() {
+    clearTimeout(posT);
+    posT = setTimeout(function () {
+      posT = 0;
+      if (dragging) return;
+      if (posPend !== null && posPend !== pos) { pos = posPend; drawPos(pos, true); }
+      posPend = null;
+    }, 1000);
+  }
   (function () {
     var h = '';
     for (var i = 0; i <= 8; i++) h += '<div class="xf-tk' + (i === 4 ? ' c' : '') + '" style="left:calc(4px + (100% - 8px) * ' + (i / 8) + ')"></div>';
@@ -467,9 +501,7 @@
   })();
   function drawPos(p, animate) {
     xf.classList.toggle('anim', !!animate);
-    cap.style.left = 'calc(4px + (100% - 8px) * ' + ((p + 100) / 200) + ')';
     var g = 100 - Math.max(0, p), c = 100 - Math.max(0, -p), bal = Math.abs(p) < 4;
-    cap.classList.toggle('bal', bal);
     xf.setAttribute('aria-valuenow', p);
     $('gPct').textContent = g; $('cPct').textContent = c;
     $('gPct').style.opacity = .45 + .55 * g / 100; $('cPct').style.opacity = .45 + .55 * c / 100;
@@ -484,6 +516,7 @@
     p = Math.max(-100, Math.min(100, Math.round(p)));
     pos = p; drawPos(p, !dragging);
     var now = Date.now();
+    if (send) posLocal();
     if (send && (now - lastSend > 40 || !dragging)) { lastSend = now; api('/api/pos', { v: p }); }
   }
   // позиція під курсором: край лінії, що рухається, іде за курсором (ліва половина — кінець лінії
@@ -493,9 +526,12 @@
     p = Math.max(-100, Math.min(100, p));
     return Math.abs(p) < 5 ? 0 : Math.round(p);
   }
-  xf.addEventListener('pointerdown', function (e) { xf.setPointerCapture(e.pointerId); dragging = true; setPos(relPos(e), true); });
+  xf.addEventListener('pointerdown', function (e) { if (e.button) return; xf.setPointerCapture(e.pointerId); dragging = true; setPos(relPos(e), true); });
   xf.addEventListener('pointermove', function (e) { if (dragging) setPos(relPos(e), true); });
-  xf.addEventListener('pointerup', function () { if (dragging) { dragging = false; api('/api/pos', { v: pos }); } });
+  function xfEnd() { if (dragging) { dragging = false; posLocal(); api('/api/pos', { v: pos }); } }
+  xf.addEventListener('pointerup', xfEnd);
+  xf.addEventListener('pointercancel', xfEnd);
+  xf.addEventListener('lostpointercapture', xfEnd);
   xf.addEventListener('dblclick', function () { setPos(0, true); });
   xf.addEventListener('wheel', function (e) { e.preventDefault(); setPos(pos + (e.deltaY < 0 ? 5 : -5), true); }, { passive: false });
   xf.addEventListener('keydown', function (e) {
@@ -512,28 +548,29 @@
       var ends = [a[a.length - 1], b[b.length - 1]].sort(function (x, y) { return (x === '→') - (y === '→'); });
       h = same ? a.slice(0, -1).concat([ends.join(' ')]).map(function (k) { return '<kbd>' + esc(k) + '</kbd>'; }).join('') : '';
     }
-    $('balKeys').innerHTML = h;
+    if (h !== balKeysH) { balKeysH = h; $('balKeys').innerHTML = h; }
   }
+  var balKeysH = null;
 
   // ---------- мікрофон (головна) ----------
-  var micSl = Slider($('micVol'), { min: 0, max: 100, step: 1, wheel: 2, key: 5, onInput: throttle(function (v) { api('/api/mic', { level: v }); }, 60), onChange: function (v) { api('/api/mic', { level: v }); } });
+  var micSl = Slider($('micVol'), { min: 0, max: 100, step: 1, wheel: 2, key: 5, onInput: throttle(function (v) { api('/api/mic', { level: v }); }, 60), onChange: function (v) { api('/api/mic', { level: v }); }, onSettle: function () { if (S) drawMic(S.mic || {}); } });
   function drawMic(m) {
     var mute = !!m.mute;
     micSl.el.classList.toggle('mute', mute);
     micSl.set(m.level || 0);
-    $('micPct').textContent = mute ? tx('Вимк.') : (m.level || 0);
+    if (mute || !micSl.busy()) $('micPct').textContent = mute ? tx('Вимк.') : (m.level || 0);
     $('micSlash').style.display = mute ? '' : 'none';
     $('micMute').style.color = mute ? 'var(--red)' : '';
   }
   $('micVol').addEventListener('pointermove', function () { if (micSl.busy()) $('micPct').textContent = micSl.get(); });
   $('micMute').onclick = function () { if (S) api('/api/mic', { mute: !S.mic.mute }); };
   // ---------- the Windows output (main screen): device and its Windows volume ----------
-  var outSl = Slider($('outVol'), { min: 0, max: 100, step: 1, wheel: 2, key: 5, onInput: throttle(function (v) { api('/api/outvol', { vol: v }); }, 60), onChange: function (v) { api('/api/outvol', { vol: v }); } });
+  var outSl = Slider($('outVol'), { min: 0, max: 100, step: 1, wheel: 2, key: 5, onInput: throttle(function (v) { api('/api/outvol', { vol: v }); }, 60), onChange: function (v) { api('/api/outvol', { vol: v }); }, onSettle: function () { if (S) drawOut(S.out || {}); } });
   function drawOut(o) {
     var mute = !!o.mute;
     outSl.el.classList.toggle('mute', mute);
-    if (!outSl.busy()) outSl.set(o.vol || 0);
-    $('outPct').textContent = mute ? tx('Вимк.') : (o.vol || 0);
+    outSl.set(o.vol || 0);
+    if (mute || !outSl.busy()) $('outPct').textContent = mute ? tx('Вимк.') : (o.vol || 0);
     $('outSlash').style.display = mute ? '' : 'none';
     $('outMute').style.color = mute ? 'var(--red)' : '';
   }
@@ -719,6 +756,7 @@
   function palBackStep() { if (palMode() === 'prio' && palFromList) palShow('out'); else palClose(); }
   function palShow(mode) {
     if (mode === 'prio') palFromList = palOpen() && palMode() !== 'prio';
+    capEnd();
     closePops();
     $('palQ').value = '';
     $('pal').dataset.mode = mode;
@@ -818,8 +856,8 @@
     var raw = m.ok ? m.db : -120, db = smooth('mic', raw), now = Date.now();
     if (raw > pkHold || now - pkAt > 1200) { pkHold = raw; pkAt = now; }
     if (raw >= -1) clipAt = now;
-    $('micLvl').style.width = lvlPct(db) + '%'; $('micLvl').style.background = vuZone(db)[2];
-    $('micPk').style.left = 'calc(' + lvlPct(pkHold) + '% - 2px)';
+    wst('micLvl', 'width', lvlPct(db) + '%'); wst('micLvl', 'background', vuZone(db)[2]);
+    wst('micPk', 'left', 'calc(' + lvlPct(pkHold) + '% - 2px)');
     $('micLvlBox').classList.toggle('clip', now - clipAt < 1000);
   }
 
@@ -866,8 +904,9 @@
   ];
   var appSig = '', tabSig = '', appSl = {}, APPS = [], appCat = 'game';
   try { appCat = localStorage.getItem('appCat') || 'game'; } catch (x) { }
-  function setAppCat(k) { appCat = k; try { localStorage.setItem('appCat', k); } catch (x) { } appSig = ''; tabSig = ''; renderApps(APPS); }
-  function renderApps(list) {
+  function setAppCat(k) { appCat = k; try { localStorage.setItem('appCat', k); } catch (x) { } appSig = ''; tabSig = ''; renderApps(APPS, true); }
+  // force: rebuilt even while a volume slider is in use (a user action: another tab, a drop)
+  function renderApps(list, force) {
     APPS = list;
     if (dd) return; // rows and tabs stay as they are until the drop; the next state redraws them
     if (!GROUPS.some(function (g) { return g.k === appCat; })) appCat = 'game';
@@ -883,8 +922,10 @@
     }).join('');
     $('appTabs').querySelectorAll('[data-cat]').forEach(function (b) { b.onclick = function () { if (b.dataset.cat !== appCat) setAppCat(b.dataset.cat); }; }); }
     $('appHint').textContent = appCat === 'media' ? tx('баланс не діє') + ' · ' + tx('Перетягніть програму в іншу групу.') : tx('Перетягніть програму в іншу групу.');
-    var sig = JSON.stringify([appCat, list.map(function (a) { return [a.exe, a.cat, a.live, a.playing, a.running, a.removable, a.vol >= 0]; })]);
-    if (sig !== appSig) {
+    var sig = JSON.stringify([appCat, list.map(function (a) { return [a.exe, a.cat, a.live, a.playing, a.running, a.vol >= 0]; })]);
+    // a volume slider in use keeps its row: the rows are rebuilt when it settles (its onSettle)
+    var held = !force && Object.keys(appSl).some(function (k) { return appSl[k].s.busy(); });
+    if (sig !== appSig && !held) {
       appSig = sig; appSl = {};
       var box = $('groups'), items = list.filter(function (a) { return a.cat === appCat; });
       box.dataset.cat = appCat;
@@ -900,7 +941,7 @@
         if (v) {
           var lab = row.querySelector('.av');
           var send = throttle(function (x) { api('/api/app', { exe: a.exe, vol: x }); }, 80);
-          appSl[a.exe] = { s: Slider(v, { min: 0, max: 100, step: 1, wheel: 2, key: 5, cls: 'sm', value: a.vol, onInput: function (x) { lab.textContent = x + '%'; send(x); }, onChange: function (x) { send(x, true); } }), lab: lab };
+          appSl[a.exe] = { s: Slider(v, { min: 0, max: 100, step: 1, wheel: 2, key: 5, cls: 'sm', value: a.vol, onInput: function (x) { lab.textContent = x + '%'; send(x); }, onChange: function (x) { send(x, true); }, onSettle: function () { renderApps(APPS); } }), lab: lab };
         }
         // removed at once; "+" brings it back
         row.querySelector('[data-rm]').onclick = function (e) { e.stopPropagation(); api('/api/app/remove', { exe: a.exe }); };
@@ -966,7 +1007,7 @@
         $('appTabs').querySelectorAll('[data-cat]').forEach(function (x) { x.classList.remove('drop'); });
         if (d.target && d.target !== d.a.cat) api('/api/app', { exe: d.a.exe, cat: d.target });
       }
-      appSig = ''; tabSig = ''; renderApps(APPS);
+      appSig = ''; tabSig = ''; renderApps(APPS, true);
     };
   }
   var pop = $('pop');
@@ -1006,12 +1047,12 @@
     var mrow = function (title, sub, btn) { return '<div class="row aeq"><span class="ri">' + icon('layers', 15) + '</span><div class="grow"><div>' + title + '</div><div class="sub">' + sub + '</div></div>' + btn + '</div>'; };
     if (md.busy) {
       // installing or removing: the audio services restart and the device is gone for a few seconds
-      h = '<div style="margin-bottom:8px">' + mrow(tx('Модуль Arcmix'), tx(md.busy === 'install' ? 'встановлюю на «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне' : 'прибираю з «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне').replace('%s', esc(md.busyName || dn)), '<button class="chip sm" disabled aria-label="' + tx('Зачекайте') + '"><span class="spin"></span></button>') + '</div>';
+      h = '<div style="margin-bottom:8px">' + mrow(tx('Модуль Arcmix'), tx(md.busy === 'install' ? 'встановлюю на «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне' : 'прибираю з «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне').replace('%s', function () { return esc(md.busyName || dn); }), '<button class="chip sm" disabled aria-label="' + tx('Зачекайте') + '"><span class="spin"></span></button>') + '</div>';
     } else if (!a.dev && (md.inst || md.free)) {
       // the Arcmix module: on any device without Equalizer APO
       h = md.inst
-        ? mrow(tx('Модуль Arcmix'), (md.live ? tx('працює на «%s»: EQ Windows без кабелів') : tx('встановлено — запрацює, щойно зазвучить звук')).replace('%s', esc(dn)), '<button class="chip sm" data-apo="modRemove">' + tx('Прибрати') + '</button>')
-        : mrow(tx('Модуль Arcmix (тест)'), tx('власний еквалайзер для «%s» без кабелів і без Equalizer APO. Потрібен дозвіл адміністратора; звук на мить зникне.').replace('%s', esc(dn)), '<button class="chip sm acc" data-apo="modInstall">' + tx('Встановити') + '</button>');
+        ? mrow(tx('Модуль Arcmix'), (md.live ? tx('працює на «%s»: EQ Windows без кабелів') : tx('встановлено — запрацює, щойно зазвучить звук')).replace('%s', function () { return esc(dn); }), '<button class="chip sm" data-apo="modRemove">' + tx('Прибрати') + '</button>')
+        : mrow(tx('Модуль Arcmix (тест)'), tx('власний еквалайзер для «%s» без кабелів і без Equalizer APO. Потрібен дозвіл адміністратора; звук на мить зникне.').replace('%s', function () { return esc(dn); }), '<button class="chip sm acc" data-apo="modInstall">' + tx('Встановити') + '</button>');
       // a headset with its own equalizer: the curve of everything is added to it only if asked (apoHs)
       if (md.inst && md.hs) {
         var hsOn2 = !!S.cfg.apoHs;
@@ -1020,7 +1061,7 @@
       }
       h = '<div style="margin-bottom:8px">' + h + '</div>';
       // with the device's enhancements off Windows runs no effect there, the module included
-      if (md.sysfx) h += note(tx('Для «%s» у Windows вимкнено «Покращення звуку», тому модуль Arcmix не працює. Увімкніть їх у властивостях пристрою.').replace('%s', dn), '<button class="chip" data-win style="margin-top:8px">' + tx('Налаштування звуку Windows') + '</button>');
+      if (md.sysfx) h += note(tx('Для «%s» у Windows вимкнено «Покращення звуку», тому модуль Arcmix не працює. Увімкніть їх у властивостях пристрою.').replace('%s', function () { return dn; }), '<button class="chip" data-win style="margin-top:8px">' + tx('Налаштування звуку Windows') + '</button>');
     } else if (!a.installed) {
       // shown with a headset's own equalizer too: AutoEQ and other connections need Equalizer APO
       h = note(tx('Еквалайзер для будь-яких навушників — без кабелів і без затримки — через безкоштовний Equalizer APO. Встановіть його, а все інше налаштуєте тут.'),
@@ -1028,9 +1069,9 @@
     } else if (!a.ready) {
       h = note(tx('Equalizer APO встановлено. Дозвольте Arcmix керувати ним — один раз, Windows попросить дозволу адміністратора.'), '<button class="chip acc" data-apo="setup" style="margin-top:8px">' + tx('Налаштувати') + '</button>');
     } else if (!a.dev) {
-      h = note(tx('Equalizer APO ще не працює на «%s». У вікні, що відкриється, позначте цей пристрій, натисніть OK і перезавантажте ПК.').replace('%s', dn), '<button class="chip acc" data-apo="devices" style="margin-top:8px">' + tx('Обрати пристрої') + '</button>');
+      h = note(tx('Equalizer APO ще не працює на «%s». У вікні, що відкриється, позначте цей пристрій, натисніть OK і перезавантажте ПК.').replace('%s', function () { return dn; }), '<button class="chip acc" data-apo="devices" style="margin-top:8px">' + tx('Обрати пристрої') + '</button>');
     } else if (a.sysfxOff) {
-      h = note(tx('Для «%s» у Windows вимкнено «Покращення звуку», тому Equalizer APO не працює. Увімкніть їх у властивостях пристрою.').replace('%s', dn), '<button class="chip" data-win style="margin-top:8px">' + tx('Налаштування звуку Windows') + '</button>');
+      h = note(tx('Для «%s» у Windows вимкнено «Покращення звуку», тому Equalizer APO не працює. Увімкніть їх у властивостях пристрою.').replace('%s', function () { return dn; }), '<button class="chip" data-win style="margin-top:8px">' + tx('Налаштування звуку Windows') + '</button>');
     } else if (a.samples) {
       // the samples of Equalizer APO change the sound next to our curve: one step clears them
       h = note(tx('В Equalizer APO досі діють зразкові налаштування: −6 дБ і підсилення басу. Вони змінюють звук разом з кривою Arcmix.'), '<button class="chip acc" data-apo="setup" style="margin-top:8px">' + tx('Прибрати зразки') + '</button>');
@@ -1138,7 +1179,12 @@
   var svg = $('eqSvg'), EW = 352, EH = 200, PX = 22, PY = 14;
   function ex(i) { return PX + i * (EW - 2 * PX) / Math.max(1, EQI.bands - 1); }
   function ey(v) { return PY + (12 - v) / 24 * (EH - 2 * PY); }
+  var eqSig = '';
   function eqDraw() {
+    // the curve and the values are drawn anew only when they change (every state push calls this)
+    var sig = JSON.stringify([eqB, eqDrag, EQI.freqs]);
+    if (sig === eqSig) { presetMarks(); return; }
+    eqSig = sig;
     var pts = eqB.map(function (v, i) { return [ex(i), ey(v)]; });
     var d = 'M' + pts[0][0] + ',' + pts[0][1];
     for (var i = 0; i < pts.length - 1; i++) {
@@ -1153,7 +1199,7 @@
       '<path d="' + d + '" fill="none" stroke="url(#eqg)" stroke-width="3" stroke-linecap="round"/>' +
       pts.map(function (p, i) { return '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="' + (eqDrag === i ? 8 : 6.5) + '" style="fill:var(--solid);stroke:' + (i < EQI.bands / 2 ? 'var(--g)' : 'var(--c)') + '" stroke-width="3"/>'; }).join('');
     $('eqVals').innerHTML = eqB.map(function (v, i) { return '<span><b>' + (v > 0 ? '+' : '') + v + '</b>' + FREQS[i] + '</span>'; }).join('');
-    if (typeof presetMarks === 'function') presetMarks();
+    presetMarks();
   }
   var eqT = 'hw'; // що налаштовуємо: гарнітуру чи програмний еквалайзер категорії (game / chat / media)
   var eqHsRunning; // the headset was on at the last render (undefined before the first)
@@ -1251,11 +1297,13 @@
   svg.setAttribute('tabindex', '-1');
   svg.addEventListener('pointerdown', function (e) { svg.focus({ preventScroll: true }); var p = svgPt(e); eqDrag = nearest(p[0]); svg.setPointerCapture(e.pointerId); eqSetAt(eqDrag, p[1]); eqSend(); });
   svg.addEventListener('pointermove', function (e) { if (eqDrag >= 0) { eqSetAt(eqDrag, svgPt(e)[1]); eqSend(); } });
-  svg.addEventListener('pointerup', function () { if (eqDrag >= 0) { eqDrag = -1; eqDraw(); eqSend(true); } });
+  function eqEnd() { if (eqDrag >= 0) { eqDrag = -1; eqDraw(); eqSend(true); } }
+  svg.addEventListener('pointerup', eqEnd);
+  svg.addEventListener('pointercancel', eqEnd);
+  svg.addEventListener('lostpointercapture', eqEnd);
   svg.addEventListener('wheel', function (e) { if (document.activeElement !== svg) return; e.preventDefault(); var i = nearest(svgPt(e)[0]); eqB[i] = clampEQ(eqB[i] + (e.deltaY < 0 ? .5 : -.5)); toCustom(); eqDraw(); eqSend(true); }, { passive: false });
   svg.addEventListener('dblclick', function (e) { var i = nearest(svgPt(e)[0]); eqB[i] = 0; toCustom(); eqDraw(); eqSend(true); });
   // власні пресети й рядок пресетів
-  var presSig = '';
   function interpFrom(freqs, vals) {
     var xs = freqs.map(Math.log2);
     return EQI.freqs.map(function (f) {
@@ -1284,10 +1332,14 @@
   }
   function presetIcon(k) { return k === 'custom' ? 'custom' : k.indexOf('u:') === 0 ? 'user' : (PICON[k] ? k : 'custom'); }
   function picon(k) { return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + PICON[k] + '</svg>'; }
+  var marksSig = '';
   function presetMarks() {
-    var k = hwOn ? 'hw' : eqP;
+    var k = hwOn ? 'hw' : eqP, ch = userChanged();
+    var sig = JSON.stringify([hwOn, eqP, ch, userPresets().map(function (p) { return p.name; })]);
+    if (sig === marksSig) { renderBar(); return; }
+    marksSig = sig;
     $('eqDropI').innerHTML = picon(hwOn ? 'game' : presetIcon(k));
-    $('eqDropT').textContent = hwOn ? tx('Пресети, вбудовані в гарнітуру') : presetLabel(k) + (userChanged() ? ' •' : '');
+    $('eqDropT').textContent = hwOn ? tx('Пресети, вбудовані в гарнітуру') : presetLabel(k) + (ch ? ' •' : '');
     $('qEqV').textContent = $('rvHsEq').textContent = hwOn ? tx('Пресети гарнітури') : presetLabel(k);
     if (!$('eqPop').classList.contains('off')) eqPopRender();
     renderBar();
@@ -1319,10 +1371,15 @@
   // saving is green, deleting red, the rest neutral
   function barBtn(id, label, acc) { var k = id === 'eqBDel' ? ' no' : acc ? ' ok' : ''; return '<button class="chip' + k + '" id="' + id + '">' + tx(label) + '</button>'; }
   // what can be done with the current curve: save / cancel changes, rename or delete the user's preset
+  var barSig = '';
   function renderBar() {
-    var bar = $('eqBar'), u = eqP.indexOf('u:') === 0 ? eqP.slice(2) : '', h = '', t = '';
+    var bar = $('eqBar'), u = eqP.indexOf('u:') === 0 ? eqP.slice(2) : '', h = '', t = '', ch = !!u && userChanged();
+    // rebuilt only on a change: the buttons keep focus across state pushes
+    var sig = JSON.stringify([nameFor, eqP, ch, !!(eqBase && curOf(eqBase))]);
+    if (sig === barSig) return;
+    barSig = sig;
     if (nameFor) { bar.classList.add('hide'); return; }
-    if (u && userChanged()) { t = tx('Пресет змінено'); h = barBtn('eqBSave', 'Зберегти', true) + barBtn('eqBUndo', 'Скасувати'); }
+    if (ch) { t = tx('Пресет змінено'); h = barBtn('eqBSave', 'Зберегти', true) + barBtn('eqBUndo', 'Скасувати'); }
     else if (u) { h = barBtn('eqBRen', 'Перейменувати') + barBtn('eqBDel', 'Видалити'); }
     else if (eqP === 'custom') { t = tx('Крива змінена'); h = barBtn('eqBNew', 'Зберегти як новий', true) + (eqBase && curOf(eqBase) ? barBtn('eqBUndo', 'Скасувати') : ''); }
     bar.classList.toggle('hide', !h);
@@ -1350,15 +1407,11 @@
     else api('/api/equser', { op: 'save', name: n, bands: eqB.slice(), freqs: EQI.freqs.slice() });
     eqP = 'u:' + n; eqBase = ''; nameMode(''); eqSend(true);
   }
-  function renderPresets() {
-    var sig = JSON.stringify([userPresets().map(function (p) { return p.name; }), I18.lang]);
-    if (sig !== presSig) presSig = sig;
-    presetMarks();
-  }
   $('eqName').placeholder = tx('Назва пресету');
   $('eqSaveP').onclick = nameOk;
   $('eqNameX').onclick = function () { nameMode(''); };
-  $('eqName').addEventListener('keydown', function (e) { if (e.key === 'Enter') nameOk(); if (e.key === 'Escape') nameMode(''); });
+  // Esc only cancels the name: it does not reach the window's Esc (back / close)
+  $('eqName').addEventListener('keydown', function (e) { if (e.key === 'Enter') nameOk(); if (e.key === 'Escape') { e.stopPropagation(); nameMode(''); } });
   // a group without a cable of its own: its tab leads to the routing settings
   $('eqTarget').querySelectorAll('button').forEach(function (b) { b.onclick = function () { if (b.classList.contains('dim')) go('settings', 'dev', 'rtCard'); else setTarget(b.dataset.t); }; });
 
@@ -1376,7 +1429,7 @@
       var e = (a.exe || '').toLowerCase();
       if (!e || seen[e]) return;
       seen[e] = 1;
-      opts += '<option value="' + esc(e) + '">' + esc(tx('Вмикати, поки у фокусі: %s').replace('%s', a.name)) + '</option>';
+      opts += '<option value="' + esc(e) + '">' + esc(tx('Вмикати, поки у фокусі: %s').replace('%s', function () { return a.name; })) + '</option>';
     });
     $('profApp').innerHTML = opts;
   }
@@ -1419,7 +1472,7 @@
     // a profile bound to an app says which one
     $('profList').querySelectorAll('[data-i]').forEach(function (b) {
       var a = apps[list[+b.dataset.i]];
-      if (a) { b.insertAdjacentHTML('beforeend', '<i class="papp">' + esc(appLabel(a)) + '</i>'); b.title = tx('Вмикати, поки у фокусі: %s').replace('%s', appLabel(a)) + ' · ' + b.title; }
+      if (a) { b.insertAdjacentHTML('beforeend', '<i class="papp">' + esc(appLabel(a)) + '</i>'); b.title = tx('Вмикати, поки у фокусі: %s').replace('%s', function () { return appLabel(a); }) + ' · ' + b.title; }
     });
     $('profAdd').onclick = function () { $('profNew').classList.toggle('hide'); if (!$('profNew').classList.contains('hide')) { renderProfApps(); $('profName').focus(); } };
   }
@@ -1433,7 +1486,7 @@
 
   // ---------- автоприглушення ----------
   function duckLabel(v) { $('duckV').textContent = v >= 100 ? tx('Вимк.') : v + '%'; }
-  var duckSl = Slider($('duck'), { min: 10, max: 100, step: 10, value: 100, onInput: duckLabel, onChange: function (v) { patch({ duckLevel: v }); } });
+  var duckSl = Slider($('duck'), { min: 10, max: 100, step: 10, value: 100, onInput: duckLabel, onChange: function (v) { patch({ duckLevel: v }); }, onSettle: function () { if (S) renderDuck(S); } });
   // індикатор на Arctis 7+ лише світиться або ні — яскравість він не змінює
   $('swLed').onclick = function () { if (S) patch({ muteLed: S.cfg.muteLed === 0 ? 3 : 0 }); };
   $('swDuckMedia').onclick = function () { patch({ duckMedia: !S.cfg.duckMedia }); };
@@ -1455,7 +1508,7 @@
     $('winDuck').classList.toggle('hide', !amt);
     $('winDuck').classList.toggle('warn', nowWin);
     if (amt) {
-      $('winDuckNow').textContent = nowWin ? tx('Зараз триває дзвінок у %s — Windows приглушує інші звуки (%a). Arcmix тут ні до чого.').replace('%s', wc.who || 'Discord').replace('%a', amt) : '';
+      $('winDuckNow').textContent = nowWin ? tx('Зараз триває дзвінок у %s — Windows приглушує інші звуки (%a). Arcmix тут ні до чого.').replace('%s', function () { return wc.who || 'Discord'; }).replace('%a', amt) : '';
       $('winDuckNow').classList.toggle('hide', !nowWin);
       $('winDuckT').textContent = tx('Під час дзвінка (наприклад, у голосовому каналі Discord) Windows сама приглушує інші звуки до кінця дзвінка (%s). Це не автоприглушення Arcmix: щоб вимкнути, на вкладці «Зв’язок» оберіть «Нічого не робити».').replace('%s', amt);
     }
@@ -1467,21 +1520,26 @@
   function duckDraw(d) {
     (function () {
       var on = S && (S.cfg.duckLevel || 100) < 100 && d.watching;
-      $('dkLvl').style.width = (on ? pct60(smooth('duck', d.db)) : 0) + '%';
-      $('dkLvl').style.background = d.voice ? 'var(--g)' : 'var(--ol)';
-      $('dkThr').style.left = pct60(d.thr) + '%'; $('dkThr').style.display = on ? '' : 'none';
-      $('dkDb').textContent = on ? tx('звук чату') + ' ' + dbTxt(d.db) + ' ' + tx('дБ') : '';
+      wst('dkLvl', 'width', (on ? pct60(smooth('duck', d.db)) : 0) + '%');
+      wst('dkLvl', 'background', d.voice ? 'var(--g)' : 'var(--ol)');
+      wst('dkThr', 'left', pct60(d.thr) + '%'); wst('dkThr', 'display', on ? '' : 'none');
+      wtx('dkDb', on ? tx('звук чату') + ' ' + dbTxt(d.db) + ' ' + tx('дБ') : '');
       // звук чату повторює іншу програму (напр. Discord «звучить» як відео в Chrome) — не розмова
       var ep = on && d.echo ? d.echo.split(' ← ') : null, nm = function (x) { return (x || '').replace(/\.exe$/i, ''); };
       $('dkEcho').classList.toggle('hide', !ep);
-      if (ep) $('dkEcho').textContent = tx('Рівень %a рухається разом зі звуком %b — це не розмова, гру не приглушую.').replace('%a', nm(ep[0])).replace('%b', nm(ep[1]));
+      if (ep) wtx('dkEcho', tx('Рівень %a рухається разом зі звуком %b — це не розмова, гру не приглушую.').replace('%a', function () { return nm(ep[0]); }).replace('%b', function () { return nm(ep[1]); }));
     })();
+  }
+  // no stream (ducking off, or another tab): the card shows the off state, as duckDraw does without a level
+  function duckReset() {
+    wst('dkLvl', 'width', '0%'); wst('dkThr', 'display', 'none'); wtx('dkDb', '');
+    $('dkEcho').classList.add('hide');
   }
   $('winDuckGo').onclick = function () { api('/api/winducking', {}); };
   // the tile: the chat sound, green while it ducks the game
   function duckTileDraw(d) {
-    $('qDuckLvl').style.width = (d.watching ? pct60(smooth('tduck', d.db)) : 0) + '%';
-    $('qDuckLvl').style.background = d.voice ? 'var(--okc)' : 'var(--ol)';
+    wst('qDuckLvl', 'width', (d.watching ? pct60(smooth('tduck', d.db)) : 0) + '%');
+    wst('qDuckLvl', 'background', d.voice ? 'var(--okc)' : 'var(--ol)');
   }
 
   // ---------- маршрутизація та обробка мікрофона ----------
@@ -1561,6 +1619,8 @@
       return '<div class="od" data-id="' + k + '"><button class="dh" data-act="grip" aria-label="' + esc(tx('Перетягнути')) + ' ' + esc(tx(STAGE_N[k])) + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button><span class="pn">' + (i + 2) + '</span>' +
         '<button class="dn go" data-st="' + k + '"><span class="sdot' + (info[i][0] ? ' on' : '') + '"></span><span class="t">' + tx(STAGE_N[k]) + '</span><span class="v">' + esc(info[i][1]) + '</span>' + icon('chev', 13) + '</button></div>';
     }).join('');
+    // the limiter comes last: its number follows the stages shown (a stage whose feature is off is left out)
+    document.querySelector('#ordCard [data-st=ceil] .pn').textContent = l.length + 2;
     $('ordList').querySelectorAll('[data-st]').forEach(function (b) { b.onclick = function () { setPage('micTab', 'st-' + b.dataset.st); }; });
     $('ordList').querySelectorAll('.dh').forEach(function (h) {
       listDrag(h, $('micTab'), function (busy) { ordDrag = busy; }, function (ids) {
@@ -1695,7 +1755,7 @@
     }
     var pair = (vs.filter(function (d) { return d.id === mf.out; })[0] || {}).pair;
     // with a known pair the app makes it Windows' default microphone while processing runs (audio::sync_fx_mic)
-    $('mfxHint').textContent = mf.out ? (pair ? tx('Поки обробка ввімкнена, мікрофоном Windows стоїть «%s»: Discord, гра й OBS з мікрофоном за замовчуванням чують оброблений голос.').replace('%s', pair) : tx('У Discord, грі чи OBS оберіть мікрофоном інший кінець цього кабелю.')) : '';
+    $('mfxHint').textContent = mf.out ? (pair ? tx('Поки обробка ввімкнена, мікрофоном Windows стоїть «%s»: Discord, гра й OBS з мікрофоном за замовчуванням чують оброблений голос.').replace('%s', function () { return pair; }) : tx('У Discord, грі чи OBS оберіть мікрофоном інший кінець цього кабелю.')) : '';
     gateSl.set(Math.max(-80, mf.gate)); if (!gateSl.busy()) $('mfxGateV').textContent = dbLabel(Math.max(-80, mf.gate), mf.gate <= -80);
     ceilSl.set(Math.min(0, mf.ceil)); if (!ceilSl.busy()) $('mfxCeilV').textContent = dbLabel(Math.min(0, mf.ceil), mf.ceil >= 0);
     setSw('swComp', !!mf.comp); $('compBox').classList.toggle('hide', !mf.comp);
@@ -1715,7 +1775,7 @@
     var mcab = mf.on ? vs.filter(function (d) { return d.id === mf.out; })[0] : null;
     var busy = have && !!mcab && (vs.length === 1 || [rc.game, rc.chat, rc.media].indexOf(mcab.id) >= 0);
     $('rtBusy').classList.toggle('hide', !busy);
-    if (busy) $('rtBusyT').textContent = tx('«%s» передає мікрофон з обробкою, тому для гри, чату й медіа не підходить: інакше співрозмовники чули б ваш звук. Кожній категорії потрібен свій кабель.').replace('%s', mcab.name);
+    if (busy) $('rtBusyT').textContent = tx('«%s» передає мікрофон з обробкою, тому для гри, чату й медіа не підходить: інакше співрозмовники чули б ваш звук. Кожній категорії потрібен свій кабель.').replace('%s', function () { return mcab.name; });
     // where more cables come from, while there is none left for routing
     $('rtMore').classList.toggle('hide', !(have && vs.filter(function (d) { return !(mf.on && d.id === mf.out); }).length === 0));
     $('rtManual').classList.toggle('hide', s.appRoute !== false || !rc.auto);
@@ -1781,7 +1841,7 @@
     else if (trouble === 'gone') $('cableWarnT').textContent = tx('Шумодав і обробка мікрофона не працюють: кабель, обраний для мікрофона, не знайдено. Встановіть VB-CABLE знову або оберіть інший кабель.');
     else if (trouble === 'off') $('cableWarnT').textContent = tx('Шумодав і обробка мікрофона не працюють: кабель, обраний для мікрофона, вимкнено у Windows.');
     else if (cabOff) $('cableWarnT').textContent = tx('Віртуальні кабелі вимкнено: у кабель не йде оброблений мікрофон, і програми, що слухають кабель, вас не почують.');
-    else if (show) $('cableWarnT').textContent = tx('%s бере мікрофон з «%s», але туди зараз нічого не йде: обробку мікрофона вимкнено.').replace('%s', cl.who).replace('%s', cl.name);
+    else if (show) $('cableWarnT').textContent = fmt(tx('%s бере мікрофон з «%s», але туди зараз нічого не йде: обробку мікрофона вимкнено.'), cl.who, cl.name);
   }
   $('cableWarnGo').onclick = function () {
     var mf = (S && S.cfg.micFx) || {};
@@ -1822,27 +1882,27 @@
       if (raw > vuHold || now - vuHoldAt > 1200) { vuHold = raw; vuHoldAt = now; }
       if (raw > vuWordDb || now - vuWordAt > 700) { vuWordDb = raw; vuWordAt = now; } // the word does not flicker
       var z = vuZone(db), zw = vuZone(vuWordDb);
-      $('vuIn').style.width = pct60(db) + '%'; $('vuIn').style.background = z[2];
-      $('vuPk').style.left = pct60(vuHold) + '%';
-      $('vuOutBox').style.visibility = run ? '' : 'hidden'; $('vuLegOut').style.visibility = run ? '' : 'hidden';
+      wst('vuIn', 'width', pct60(db) + '%'); wst('vuIn', 'background', z[2]);
+      wst('vuPk', 'left', pct60(vuHold) + '%');
+      wst('vuOutBox', 'visibility', run ? '' : 'hidden'); wst('vuLegOut', 'visibility', run ? '' : 'hidden');
       $('vuGate').classList.toggle('hide', !run || mf.gate <= -100); $('vuCeil').classList.toggle('hide', !run || mf.ceil >= 0);
       if (run) {
-        $('vuOut').style.width = pct60(smooth('out', m.out)) + '%';
-        $('vuGate').style.left = pct60(Math.max(-60, mf.gate)) + '%'; $('vuCeil').style.left = pct60(mf.ceil) + '%';
+        wst('vuOut', 'width', pct60(smooth('out', m.out)) + '%');
+        wst('vuGate', 'left', pct60(Math.max(-60, mf.gate)) + '%'); wst('vuCeil', 'left', pct60(mf.ceil) + '%');
       }
       var gated = run && !m.open && vuWordDb > -50;
-      $('vuWord').textContent = m.ok ? (gated ? tx('нижче порогу') : tx(zw[1])) : tx('мікрофон не знайдено');
-      $('vuWord').style.color = m.ok && !gated ? zw[2] : 'var(--ov)';
-      $('vuDbIn').textContent = m.ok ? dbTxt(db) + ' ' + tx('дБ') : '—';
-      $('vuDbOut').textContent = run ? dbTxt(m.out) + ' ' + tx('дБ') : '—';
+      wtx('vuWord', m.ok ? (gated ? tx('нижче порогу') : tx(zw[1])) : tx('мікрофон не знайдено'));
+      wst('vuWord', 'color', m.ok && !gated ? zw[2] : 'var(--ov)');
+      wtx('vuDbIn', m.ok ? dbTxt(db) + ' ' + tx('дБ') : '—');
+      wtx('vuDbOut', run ? dbTxt(m.out) + ' ' + tx('дБ') : '—');
     })();
   }
 
   // the tile: the microphone before processing (dim) and what is left after it
   function nsTileDraw(m) {
     var run = !!m.run && !!m.ok;
-    $('qNsIn').style.width = (run ? pct60(smooth('tin', m.in)) : 0) + '%';
-    $('qNsOut').style.width = (run ? pct60(smooth('tout', m.out)) : 0) + '%';
+    wst('qNsIn', 'width', (run ? pct60(smooth('tin', m.in)) : 0) + '%');
+    wst('qNsOut', 'width', (run ? pct60(smooth('tout', m.out)) : 0) + '%');
   }
 
   // ---------- VST-плагіни ----------
@@ -1927,9 +1987,17 @@
   }
   // while a key is being picked the app's hotkeys and push-to-talk are off: pressing the same keys sets them
   // instead of doing their job
-  var capKind = '', capName = '';
-  function capStart(kind, name) { if (!capKind) api('/api/hkcapture', { on: true }); capKind = kind; capName = name || ''; renderKeys(); }
-  function capEnd() { if (capKind) api('/api/hkcapture', { on: false }); capKind = ''; capName = ''; if (S) renderKeys(); }
+  // the app ends picking by itself after 20 s (hotkeys::capture); the window ends it then too
+  var capKind = '', capName = '', capT = 0;
+  function capStart(kind, name) {
+    if (!capKind) { api('/api/hkcapture', { on: true }); capT = setTimeout(capEnd, 20000); }
+    capKind = kind; capName = name || ''; renderKeys();
+  }
+  function capEnd() {
+    if (!capKind) return;
+    clearTimeout(capT); capT = 0;
+    api('/api/hkcapture', { on: false }); capKind = ''; capName = ''; if (S) renderKeys();
+  }
   document.addEventListener('visibilitychange', function () { if (document.hidden && capKind) capEnd(); });
   document.addEventListener('keydown', function (e) {
     if (!capKind) return;
@@ -1949,7 +2017,6 @@
     var m = { 1: 4, 3: 5, 4: 6 }[e.button];
     if (capKind === 'ptt' && m) { e.preventDefault(); e.stopPropagation(); patch({ pttKey: m, ptt: true }); capEnd(); }
   }, true);
-  document.addEventListener('mouseup', function (e) { if (e.button === 3 || e.button === 4) e.preventDefault(); }, true);
   $('pttSet').onclick = function () { if (capKind === 'ptt') capEnd(); else capStart('ptt'); };
   $('pttClear').onclick = function () { if (capKind === 'ptt') capEnd(); patch({ pttKey: 0, ptt: false }); };
   $('swPtt').onclick = function () {
@@ -1958,9 +2025,14 @@
     if (!on && capKind === 'ptt') capEnd();
   };
   var HK = [['game', 'Більше гри'], ['chat', 'Більше чату'], ['balance', 'Порівну'], ['mic', 'Вимкнути / увімкнути мікрофон'], ['out', 'Наступний пристрій виводу'], ['outPrev', 'Попередній пристрій виводу'], ['in', 'Наступний пристрій вводу'], ['inPrev', 'Попередній пристрій вводу']];
+  var keysSig = '';
   function renderKeys() {
     if (!S) return;
     var c = S.cfg, hk = c.hotkeys || {}, err = S.hotkeyErr || [];
+    // rebuilt only on a change: a focused key button keeps its focus across state pushes
+    var sig = JSON.stringify([capKind, capName, c.pttKey, !!c.ptt, hk, err]);
+    if (sig === keysSig) return;
+    keysSig = sig;
     $('pttClear').classList.toggle('hide', !c.pttKey || capKind === 'ptt');
     if (capKind !== 'ptt') { $('pttKeyName').textContent = keyName(c.pttKey); $('pttSet').textContent = c.pttKey ? tx('Змінити') : tx('Обрати клавішу'); }
     else { $('pttKeyName').textContent = tx('Натисніть клавішу…'); $('pttSet').textContent = tx('Скасувати'); }
@@ -2023,7 +2095,7 @@
   // теми
   var themesEl = $('themes');
   var penSvg = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>';
-  function themeButtons(box, size, onPick) {
+  function themeButtons(box, onPick) {
     THEMES.forEach(function (t) {
       var b = document.createElement('button'); b.dataset.k = t.k; b.title = tx(t.n); b.setAttribute('aria-label', tx(t.n));
       if (t.badge) b.innerHTML = '<span class="tbadge">' + t.badge + '</span>';
@@ -2031,7 +2103,7 @@
       b.onclick = function () { onPick(t.k); }; box.appendChild(b);
     });
   }
-  themeButtons(themesEl, 36, function (k) { patch({ theme: k }); });
+  themeButtons(themesEl, function (k) { patch({ theme: k }); });
   // a small picture of a theme as it looks: window background, a card, game and chat colours, a pressed chip
   function swatch(t, mode) {
     var k = makeTokens(t, mode);
@@ -2062,14 +2134,26 @@
     var hex = r2h(hsl2r(hH.get() / 360, hS.get() / 100, hL.get() / 100));
     $(SLOTE[slot]).style.background = hex;
     $('hexIn').value = hex.toUpperCase();
+    hslOwn = hex.toUpperCase();
     clearTimeout(hslT); hslT = setTimeout(function () { var o = {}; o[SLOTK[slot]] = hex; patch(o); }, 90);
   }
   var hH = Slider($('hH'), { min: 0, max: 360, step: 1, cls: 'hue', key: 5, wheel: 4, onInput: hslInput });
   var hS = Slider($('hS'), { min: 0, max: 100, step: 1, cls: 'hue', key: 5, wheel: 2, onInput: hslInput });
   var hL = Slider($('hL'), { min: 3, max: 95, step: 1, cls: 'hue', key: 5, wheel: 2, onInput: hslInput });
   function syncHSL() {
-    var h = r2hsl(h2r(slotHex())); hH.set(Math.round(h[0] * 360)); hS.set(Math.round(h[1] * 100)); hL.set(Math.round(h[2] * 100)); paintHSL();
+    var h = r2hsl(h2r(slotHex())); hH.set(Math.round(h[0] * 360), true); hS.set(Math.round(h[1] * 100), true); hL.set(Math.round(h[2] * 100), true); paintHSL();
     if (document.activeElement !== $('hexIn')) $('hexIn').value = slotHex().toUpperCase();
+  }
+  // the sliders follow the colours only when they change, and not when the change is the colour they made
+  // themselves: from the hex code alone the hue is lost at no saturation and the extremes of lightness
+  var hslSig = '', hslOwn = '';
+  function hslSigOf(c) { return JSON.stringify([c.customA, c.customB, c.customS, slot]); }
+  function hslFollow(c) {
+    if (hH.busy() || hS.busy() || hL.busy()) return;
+    var sig = hslSigOf(c);
+    if (sig === hslSig) return;
+    hslSig = sig;
+    if (slotHex().toUpperCase() !== hslOwn) syncHSL();
   }
   function paintHSL() {
     var H = hH.get(), Sa = hS.get(), Li = hL.get();
@@ -2078,7 +2162,7 @@
     hL.track.style.background = 'linear-gradient(90deg,hsl(' + H + ',' + Sa + '%,3%),hsl(' + H + ',' + Sa + '%,50%),hsl(' + H + ',' + Sa + '%,95%))';
   }
   document.querySelectorAll('.slot').forEach(function (b) {
-    b.onclick = function () { slot = b.dataset.slot; document.querySelectorAll('.slot').forEach(function (x) { x.setAttribute('aria-pressed', x === b); }); syncHSL(); };
+    b.onclick = function () { slot = b.dataset.slot; document.querySelectorAll('.slot').forEach(function (x) { x.setAttribute('aria-pressed', x === b); }); syncHSL(); if (S) hslSig = hslSigOf(S.cfg); };
   });
   // код кольору: #RRGGBB (з # чи без) — будь-який колір, зокрема відповідник Pantone
   $('hexIn').addEventListener('input', function () {
@@ -2088,6 +2172,8 @@
     $(SLOTE[slot]).style.background = v;
   });
   $('hexIn').addEventListener('blur', function () { this.value = slotHex().toUpperCase(); });
+  // Esc puts the saved code back (as leaving the field does) and does not reach the window's Esc (back)
+  $('hexIn').addEventListener('keydown', function (e) { if (e.key === 'Escape') { e.stopPropagation(); this.value = slotHex().toUpperCase(); } });
   [['cornSeg', 'corners'], ['lvlSet', 'loudness']].forEach(function (x) {
     $(x[0]).querySelectorAll('button').forEach(function (b) { b.onclick = function () { var o = {}; o[x[1]] = b.dataset.v; patch(o); }; });
   });
@@ -2201,7 +2287,7 @@
       }
       var obHint = function (on) {
         var m = S.cfg.micFx || {}, c = on && (m.out ? virt().filter(function (d) { return d.id === m.out; })[0] : freeMicCable());
-        $('obMfxHint').textContent = c && c.pair ? tx('Поки обробка ввімкнена, мікрофоном Windows стоїть «%s»: Discord, гра й OBS з мікрофоном за замовчуванням чують оброблений голос.').replace('%s', c.pair) : '';
+        $('obMfxHint').textContent = c && c.pair ? tx('Поки обробка ввімкнена, мікрофоном Windows стоїть «%s»: Discord, гра й OBS з мікрофоном за замовчуванням чують оброблений голос.').replace('%s', function () { return c.pair; }) : '';
       };
       obHint(!!mf.on);
       $('obMfx').onclick = function () {
@@ -2213,7 +2299,7 @@
     } else if (obStep === 2) { // EQ Windows everywhere: the Arcmix module on every output device by itself (apoAuto)
       var md = S.apoMod || {}, auto = S.cfg.apoAuto !== false;
       obModSig = obModKey(S);
-      var st = md.busy ? tx(md.busy === 'install' ? 'встановлюю на «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне' : 'прибираю з «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне').replace('%s', md.busyName || '')
+      var st = md.busy ? tx(md.busy === 'install' ? 'встановлюю на «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне' : 'прибираю з «%s»: підтвердіть дозвіл у вікні Windows, потім звук на кілька секунд зникне').replace('%s', function () { return md.busyName || ''; })
         : md.allDevs && md.onDevs >= md.allDevs ? tx('працює на всіх пристроях виводу')
         : md.onDevs ? tx('працює на %s з %s пристроїв виводу').replace('%s', md.onDevs).replace('%s', md.allDevs) : '';
       b.innerHTML = '<h1>' + tx('Еквалайзер для всього звуку') + '</h1><div class="sub" style="font-size:13px;line-height:1.45">' + tx('Крива «EQ Windows» діє на все, що грає, на будь-якому пристрої — без кабелів і без затримки. Для цього Arcmix сам додає свій модуль у звук Windows на всі пристрої виводу, а згодом і на нові. Windows просить дозволу адміністратора — один раз на всі пристрої, що є зараз; звук на мить зникне.') + '</div>' +
@@ -2221,7 +2307,7 @@
       $('obMod').onclick = function () { var on = this.getAttribute('aria-checked') !== 'true'; this.setAttribute('aria-checked', on); patch({ apoAuto: on }); };
     } else if (obStep === 3) {
       b.innerHTML = '<h1>' + tx('Оберіть вигляд') + '</h1><div class="sub" style="font-size:13px">' + tx('Тему можна змінити будь-коли в налаштуваннях.') + '</div><div class="obt" id="obThemes"></div><div class="seg" id="obMode"><button data-v="dark">' + tx('Темна') + '</button><button data-v="light">' + tx('Світла') + '</button><button data-v="auto">' + tx('Як у Windows') + '</button></div>';
-      themeButtons($('obThemes'), 36, function (k) { patch({ theme: k }); });
+      themeButtons($('obThemes'), function (k) { patch({ theme: k }); });
       themeMarks($('obThemes'), S.cfg.theme, S.cfg);
       $('obMode').querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', x.dataset.v === (S.cfg.mode || 'dark')); x.onclick = function () { patch({ mode: x.dataset.v }); }; });
     } else {
@@ -2241,37 +2327,55 @@
   $('obBack').onclick = function () { if (obStep > 0) { obStep--; obRender(); } };
   $('obAgain').onclick = function () { obStep = 0; $('ob').classList.remove('hide'); obRender(); };
 
-  // ---------- level meters: streams from the app (only of what is visible), drawn every frame ----------
-  var MS = {}, MV = {}, SM = {}, meterRaf = 0;
+  // ---------- level meters: streams from the app (only of what is visible), drawn in animation frames ----------
+  // a frame is drawn when new levels came or while a falling level is still moving; otherwise no frames
+  var MS = {}, MV = {}, MF = {}, MM = {}, SM = {}, meterRaf = 0, smMove = false;
   // a fast rise and a smooth fall, as level meters do
-  function smooth(k, v) { var o = SM[k]; SM[k] = o === undefined || v >= o ? v : o + (v - o) * 0.2; return SM[k]; }
+  function smooth(k, v) {
+    var o = SM[k]; SM[k] = o === undefined || v >= o ? v : o + (v - o) * 0.2;
+    if (SM[k] - v > .05 && SM[k] > -60) smMove = true; // still falling within the scale (−60…0 dB)
+    return SM[k];
+  }
+  // a meter not on screen (a page of its tab is open) is not drawn; its stream stays (it keeps the processing awake)
   var DRAW = {
     mic: micMeterDraw,
-    fx: function (m) { if (tab === 'micTab') vuDraw(m); else nsTileDraw(m); },
-    duck: function (d) { if (tab === 'sound') duckDraw(d); else duckTileDraw(d); }
+    fx: function (m) { if (tab === 'micTab') { if (!PG.micTab) vuDraw(m); } else nsTileDraw(m); },
+    duck: function (d) { if (tab === 'sound') { if (!PG.sound) duckDraw(d); } else duckTileDraw(d); }
   };
   function meterLoop() {
-    var any = false;
-    for (var k in MS) { any = true; if (MV[k]) DRAW[k](MV[k]); }
-    meterRaf = any ? requestAnimationFrame(meterLoop) : 0;
+    var again = false;
+    meterRaf = 0;
+    for (var k in MS) {
+      if (!MV[k] || !(MF[k] || MM[k])) continue;
+      MF[k] = false; smMove = false;
+      DRAW[k](MV[k]);
+      MM[k] = smMove; if (smMove) again = true;
+    }
+    if (again) meterRaf = requestAnimationFrame(meterLoop);
   }
   function meterStream(k, on) {
     if (on && !MS[k]) {
       MS[k] = new EventSource('/api/meters?k=' + TOK + '&m=' + k);
-      MS[k].onmessage = function (e) { try { MV[k] = JSON.parse(e.data); } catch (x) { } };
-      if (!meterRaf) meterRaf = requestAnimationFrame(meterLoop);
+      MS[k].onmessage = function (e) {
+        try { MV[k] = JSON.parse(e.data); } catch (x) { return; }
+        MF[k] = true;
+        if (!meterRaf) meterRaf = requestAnimationFrame(meterLoop);
+      };
     }
-    if (!on && MS[k]) { MS[k].close(); delete MS[k]; delete MV[k]; }
+    if (!on && MS[k]) { MS[k].close(); delete MS[k]; delete MV[k]; delete MF[k]; delete MM[k]; }
   }
   var tMon = 0;
   function pollers() {
     var vis = !document.hidden;
     // the Mix tab: the microphone level, and the noise and ducking tiles while they work (unless turned off)
     var home = vis && tab === 'mix' && !!S && S.cfg.homeMeters !== false;
-    var wantMic = home, wantFx = vis && tab === 'micTab' || home && $('qNs').classList.contains('live'), wantDuck = vis && tab === 'sound' || home && $('qDuck').classList.contains('live');
+    // the Sound tab: the chat level only while ducking is on
+    var duckOn = !!S && feat('duck') && (S.cfg.duckLevel || 100) < 100;
+    var wantMic = home, wantFx = vis && tab === 'micTab' || home && $('qNs').classList.contains('live'), wantDuck = vis && tab === 'sound' && duckOn || home && $('qDuck').classList.contains('live');
     var m = S && S.monitor, wantMon = vis && m && (m.mode === 'record' || m.mode === 'play');
-    if (!wantMic && MS.mic) $('micLvl').style.width = '0';
-    if (!wantFx && MS.fx) { $('vuIn').style.width = '0'; $('vuOut').style.width = '0'; }
+    if (!wantMic && MS.mic) wst('micLvl', 'width', '0');
+    if (!wantFx && MS.fx) { wst('vuIn', 'width', '0'); wst('vuOut', 'width', '0'); }
+    if (!wantDuck) duckReset();
     meterStream('mic', wantMic); meterStream('fx', wantFx); meterStream('duck', wantDuck);
     if (wantMon && !tMon) tMon = setInterval(monTick, 150);
     if (!wantMon && tMon) { clearInterval(tMon); tMon = 0; }
@@ -2290,7 +2394,9 @@
       });
     });
   }
+  // a show: the page turns visible and gets the focus (fly::open); either one sends it
   document.addEventListener('visibilitychange', aliveSoon);
+  window.addEventListener('focus', aliveSoon);
 
   // ---------- стан ----------
   function render(s) {
@@ -2318,7 +2424,7 @@
       : lm.old ? tx('Модуль Arcmix на пристроях старіший за програму і вирівнювання ще не вміє. Оновлення попросить дозволу адміністратора, звук на кілька секунд зникне.') : '';
     $('lvlNote').classList.toggle('hide', !lvlMsg); $('lvlNoteT').textContent = lvlMsg;
     $('lvlUpd').classList.toggle('hide', !(c.loudness && lm.old && !lm.busy && lm.onDevs));
-    if (c.theme === 'custom' && !(hH.busy() || hS.busy() || hL.busy())) syncHSL();
+    if (c.theme === 'custom') hslFollow(c);
     // the tray icon: what it shows, and the wheel over it flips that for a while (or moves the balance)
     pressed('trayShow', c.trayBattery ? 'battery' : 'icon');
     // when the tray shows the battery at all (tray.rs batt_source)
@@ -2335,7 +2441,7 @@
     // hardware ChatMix: chat apps play to the headset's "Chat" device (audio::route_app)
     var hsChat = s.hwChatmix && s.out && s.out.chat;
     $('chatHsRow').classList.toggle('hide', !hsChat);
-    if (hsChat) { setSw('swChatHs', c.chatToHs !== false); $('chatHsSub').textContent = tx('програми «Чату» грають у «%s»: коліщатко ChatMix на гарнітурі міксує їх із грою').replace('%s', s.out.chat); }
+    if (hsChat) { setSw('swChatHs', c.chatToHs !== false); $('chatHsSub').textContent = tx('програми «Чату» грають у «%s»: коліщатко ChatMix на гарнітурі міксує їх із грою').replace('%s', function () { return s.out.chat; }); }
     pressed('lowSeg', c.lowLevel || 20); $('lowSeg').classList.toggle('hide', !c.lowBattery);
     $('battEst').textContent = s.battHours > 0 && !s.charging ? tx('Прогноз роботи від батареї:') + ' ≈ ' + s.battHours + ' ' + tx('год') : tx('Прогноз роботи з’явиться, коли заряд почне знижуватися.');
     setSw('swSwitch', c.autoSwitch); setSw('swSwitchMic', c.switchMic); $('switchMicRow').classList.toggle('hide', !c.autoSwitch);
@@ -2409,7 +2515,7 @@
     // a chat app set in itself to the headset's "Game" device: Windows cannot move it, the dial mixes it as game
     var cm = s.chatMiss || [], o = s.out || {};
     $('chatMiss').classList.toggle('hide', !cm.length || !o.chat);
-    if (cm.length && o.chat) $('chatMiss').textContent = tx('%s грає в «%s», тож коліщатко ChatMix глушить його разом із грою. Оберіть у його налаштуваннях вивід «%s».').replace('%s', cm.join(', ')).replace('%s', o.short || o.name).replace('%s', o.chat);
+    if (cm.length && o.chat) $('chatMiss').textContent = fmt(tx('%s грає в «%s», тож коліщатко ChatMix глушить його разом із грою. Оберіть у його налаштуваннях вивід «%s».'), cm.join(', '), o.short || o.name, o.chat);
     $('nativeBox').classList.toggle('hide', dev.native === false);
     // users of other headsets do not see settings of a headset Arcmix cannot talk to
     $('devCard').classList.toggle('hide', !s.connected);
@@ -2437,7 +2543,7 @@
     // the hours left after the charge (charging: the battery itself breathes instead)
     var hrs = !bt && s.connected && s.haveBattery ? (s.charging ? '' : (s.battHours > 0 ? '≈' + (s.battHours >= 10 ? Math.round(s.battHours) : s.battHours) + ' ' + tx('год') : '')) : '';
     $('heroSub').textContent = hrs; $('heroSub').classList.toggle('hide', !hrs);
-    if (!dragging) { pos = s.pos; drawPos(pos, !first); }
+    if (dragging || posT) posPend = s.pos; else { pos = s.pos; drawPos(pos, !first); }
     var m = s.mic || {};
     $('micCard').style.opacity = m.ok ? 1 : .55;
     $('micName').textContent = c.micDev || c.winCtl ? (m.ok ? m.name : tx('мікрофон не знайдено')) : (m.ok ? m.name : tx('Як у Windows'));
@@ -2450,10 +2556,11 @@
     drawMic(m);
     drawOut(s.out || {});
     $('outCard').classList.toggle('hide', !c.winCtl);
-    if (eqDrag < 0 && Date.now() - eqLocal > 1500) { eqLoad(s); eqDraw(); }
-    renderPresets(); eqDraw();
+    if (eqDrag < 0 && Date.now() - eqLocal > 1500) eqLoad(s);
+    eqDraw();
     renderApps(s.apps || []);
-    aliveSoon();
+    // the watchdog: the first state after a load; each show sends it too (visibilitychange, focus)
+    if (first) aliveSoon();
     if (!c.onboarded && obStep === -1) { obStep = 0; $('ob').classList.remove('hide'); obRender(); }
     else if (obStep === 2 && obModKey(s) !== obModSig) obRender();
     else if (obStep === 3) { themeMarks($('obThemes'), c.theme, c); $('obMode').querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', x.dataset.v === (c.mode || 'dark')); }); }

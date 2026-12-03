@@ -134,11 +134,24 @@ fn main() {
     }
     // started by "Update": the previous copy is still quitting — its window shown here when ready
     let updated = args.get(1).is_some_and(|a| a == "--after-update");
+    let since = std::time::Instant::now();
     if updated {
         update::after_update(args.get(2).and_then(|p| p.parse().ok()).unwrap_or(0));
     }
-    let mutex = unsafe { CreateMutexW(None, false, w!(r"Local\ArcmixSingleton")) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    let create = || unsafe { (CreateMutexW(None, false, w!(r"Local\ArcmixSingleton")), GetLastError() == ERROR_ALREADY_EXISTS) };
+    let (mut mutex, mut exists) = create();
+    // after "Update" the previous copy may take longer to quit than after_update waits: its window must not
+    // be asked to show (it is closing) — the mutex is waited for instead
+    while updated && exists && since.elapsed() < std::time::Duration::from_secs(90) {
+        if let Ok(h) = mutex {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        (mutex, exists) = create();
+    }
+    if exists {
         show_running(); // a copy runs already — its window is shown
         return;
     }

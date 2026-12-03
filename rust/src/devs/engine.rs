@@ -20,7 +20,6 @@ pub struct DevField {
     pub typ: String,
     pub constant: Option<Value>,
     pub range: Vec<Value>,
-    pub values: Vec<Value>,
     pub values_mapping: BTreeMap<String, String>,
     pub repeat: i64,
     pub size: i64,
@@ -109,7 +108,6 @@ pub struct DevEventField {
     pub name: String,
     pub byte: usize,
     pub transform: String,
-    pub display_type: String,
     pub role: String,
 }
 
@@ -117,7 +115,6 @@ pub struct DevEventField {
 #[serde(default)]
 pub struct DevSideEffect {
     pub call: String,
-    pub arg_byte: Option<i64>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -135,7 +132,6 @@ pub struct DevReadMap {
     pub field: String,
     pub fields: Vec<String>,
     pub transform: String,
-    pub display_type: String,
     pub role: String,
     pub roles: Vec<Value>,
 }
@@ -152,7 +148,6 @@ pub struct DevReadEntry {
 #[serde(default)]
 pub struct DevCall {
     pub call: String,
-    pub args: Option<Value>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -160,7 +155,6 @@ pub struct DevCall {
 pub struct DevIface {
     pub interface: i32,
     pub usage_page: i32,
-    pub usage: i32,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -174,13 +168,10 @@ pub struct Variant {
 #[serde(default)]
 pub struct DevHid {
     pub usage_page: i32,
-    pub usage: i32,
     #[serde(rename = "command_interface")]
     pub command: Option<DevIface>,
     #[serde(rename = "sync_interface")]
     pub sync: Option<DevIface>,
-    #[serde(rename = "unnumbered_reports")]
-    pub unnumbered: bool,
     /// the described interface is in doubt: another vendor collection is taken when it is missing (quirks)
     #[serde(skip)]
     pub any_iface: bool,
@@ -190,7 +181,6 @@ pub struct DevHid {
 #[serde(default)]
 pub struct DevDevice {
     pub name: String,
-    pub vendor_id: i32,
     pub variants: Vec<Variant>,
     pub hid: DevHid,
     pub capabilities: Vec<String>,

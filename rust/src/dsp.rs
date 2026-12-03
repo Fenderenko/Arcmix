@@ -11,7 +11,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -154,8 +154,6 @@ struct FifoState {
 pub struct StreamFifo {
     st: Mutex<FifoState>,
     pub underruns: AtomicI32,
-    /// frames received in total (for "there is signal")
-    pub last_data: AtomicI64,
 }
 
 impl FifoState {
@@ -209,7 +207,6 @@ impl StreamFifo {
                 low: f64::MAX,
             }),
             underruns: AtomicI32::new(0),
-            last_data: AtomicI64::new(0),
         }
     }
 
@@ -222,7 +219,6 @@ impl StreamFifo {
         let mut g = self.lock();
         let f = &mut *g;
         f.buf.extend_from_slice(fr);
-        self.last_data.fetch_add((fr.len() / f.ch) as i64, Ordering::Relaxed);
         // overflow (the output stopped or lags far behind): keep the target reserve
         let fill = f.frames() as f64 - f.rd;
         if fill > f.max_t * 4.0 {
@@ -463,12 +459,13 @@ impl MicCtl {
 
     /// Installs a new plugin chain (None — none) and frees the old one once the audio thread has
     /// left it. If the audio thread does not leave it within max_wait, the old chain is leaked
-    /// instead of being freed under it.
-    pub fn set_ext(&self, e: Option<Box<ExtFn>>, max_wait: Duration) {
+    /// instead of being freed under it. Returns true when the old chain was freed or there was none;
+    /// false — it was leaked (still busy).
+    pub fn set_ext(&self, e: Option<Box<ExtFn>>, max_wait: Duration) -> bool {
         let p = e.map_or(std::ptr::null_mut(), |b| Box::into_raw(Box::new(b)) as *mut c_void);
         let old = self.ext.swap(p, Ordering::SeqCst);
         if old.is_null() {
-            return;
+            return true;
         }
         let t = Instant::now();
         while self.busy.load(Ordering::SeqCst) && t.elapsed() < max_wait {
@@ -476,9 +473,10 @@ impl MicCtl {
         }
         if self.busy.load(Ordering::SeqCst) {
             crate::logf!("mic: plugin chain still busy, not freed");
-            return;
+            return false;
         }
         drop(unsafe { Box::from_raw(old as *mut Box<ExtFn>) });
+        true
     }
 }
 
@@ -544,6 +542,8 @@ pub struct MicProc {
     comp_env: f64,
     dn: Option<Box<Denoiser>>,
     nv: Option<Box<crate::nvafx::NvDenoiser>>,
+    /// a NVIDIA effect let go of, waiting to be handed over to the router thread (nvafx::discard)
+    nv_old: Option<Box<crate::nvafx::NvDenoiser>>,
 }
 
 impl MicProc {
@@ -564,7 +564,7 @@ impl MicProc {
             busy: AtomicBool::new(false),
             rate: fs as u32,
         });
-        MicProc { ctl, fs, ch, hp: highpass(fs, 80.0, 0.707), hp_st: vec![BqState::default(); ch], env: 0.0, gate: 1.0, hold: 0, lim_env: 0.0, comp_env: 0.0, dn: None, nv: None }
+        MicProc { ctl, fs, ch, hp: highpass(fs, 80.0, 0.707), hp_st: vec![BqState::default(); ch], env: 0.0, gate: 1.0, hold: 0, lim_env: 0.0, comp_env: 0.0, dn: None, nv: None, nv_old: None }
     }
 
     pub fn process(&mut self, buf: &mut [f32]) {
@@ -604,15 +604,18 @@ impl MicProc {
     /// Denoiser: created on first use, its state is dropped once switched off; the NVIDIA one takes
     /// over from RNNoise once it has loaded in the background (another NVIDIA mode: RNNoise until then).
     fn st_denoise(&mut self, buf: &mut [f32]) {
-        let (ctl, ch, fs) = (&*self.ctl, self.ch, self.fs);
-        if !ctl.denoise.load(Ordering::Relaxed) {
+        let (ch, fs) = (self.ch, self.fs);
+        if let Some(d) = self.nv_old.take() {
+            self.nv_old = crate::nvafx::discard(d);
+        }
+        if !self.ctl.denoise.load(Ordering::Relaxed) {
             self.dn = None;
-            self.nv = None;
+            self.nv_let_go();
             return;
         }
-        let quality = ctl.quality.load(Ordering::Relaxed);
+        let quality = self.ctl.quality.load(Ordering::Relaxed);
         if !quality || self.nv.as_ref().is_some_and(|d| d.stale()) {
-            self.nv = None;
+            self.nv_let_go();
         }
         if quality && self.nv.is_none() {
             if let Some(m) = crate::nvafx::take() {
@@ -624,6 +627,17 @@ impl MicProc {
             Some(d) => d.process(buf, ch),
             None => self.dn.get_or_insert_with(|| Box::new(Denoiser::new(fs as u32))).process(buf, ch),
         }
+    }
+
+    /// Lets the NVIDIA effect go: the router thread frees it (NvAFX_DestroyEffect takes tens of ms);
+    /// while the hand-over is busy it waits in nv_old. Only if one waits there already is the older
+    /// freed here.
+    fn nv_let_go(&mut self) {
+        let Some(d) = self.nv.take() else { return };
+        if let Some(old) = self.nv_old.take() {
+            drop(crate::nvafx::discard(old));
+        }
+        self.nv_old = crate::nvafx::discard(d);
     }
 
     /// Plugins (if any).
@@ -689,6 +703,13 @@ impl MicProc {
                 buf[k * ch + c] = (buf[k * ch + c] as f64 * self.gate) as f32;
             }
         }
+        // no denormals in long silence or with the gate closed
+        if self.env < 1e-9 {
+            self.env = 0.0;
+        }
+        if self.gate < 1e-9 {
+            self.gate = 0.0;
+        }
         store_max(&ctl.peak, peak_in);
     }
 
@@ -706,24 +727,39 @@ impl MicProc {
         let att = 1.0 - (-1.0 / (0.005 * fs)).exp();
         let rel = 1.0 - (-1.0 / (0.150 * fs)).exp();
         let (knee, slope) = (6.0, 1.0 / ratio - 1.0);
+        // below the knee the gain is the make-up gain alone: checked in the linear domain, no log per frame
+        let knee_lo = 10f64.powf((thr - knee / 2.0) / 20.0);
+        let g0 = 10f64.powf(makeup / 20.0);
+        // to_db gives −120 below 1e-6: the same decision there
+        let low_below = -120.0 - thr <= -knee / 2.0;
         for k in 0..buf.len() / ch {
             let mut x = 0f64;
             for c in 0..ch {
                 x = x.max((buf[k * ch + c] as f64).abs());
             }
             self.comp_env += (x - self.comp_env) * if x > self.comp_env { att } else { rel };
-            let over = to_db(self.comp_env) - thr;
-            let gr = if over <= -knee / 2.0 {
-                0.0
-            } else if over < knee / 2.0 {
-                slope * (over + knee / 2.0).powi(2) / (2.0 * knee)
+            let below = if self.comp_env < 1e-6 { low_below } else { self.comp_env <= knee_lo };
+            let g = if below {
+                g0
             } else {
-                slope * over
+                let over = to_db(self.comp_env) - thr;
+                let gr = if over <= -knee / 2.0 {
+                    0.0
+                } else if over < knee / 2.0 {
+                    slope * (over + knee / 2.0).powi(2) / (2.0 * knee)
+                } else {
+                    slope * over
+                };
+                10f64.powf((gr + makeup) / 20.0)
             };
-            let g = 10f64.powf((gr + makeup) / 20.0);
-            for c in 0..ch {
-                buf[k * ch + c] = (buf[k * ch + c] as f64 * g) as f32;
+            if g != 1.0 {
+                for c in 0..ch {
+                    buf[k * ch + c] = (buf[k * ch + c] as f64 * g) as f32;
+                }
             }
+        }
+        if self.comp_env < 1e-9 {
+            self.comp_env = 0.0; // no denormals in silence
         }
     }
 
@@ -759,6 +795,9 @@ impl MicProc {
                 buf[k * ch + c] = v as f32;
                 peak_out = peak_out.max(v.abs());
             }
+        }
+        if self.lim_env < 1e-9 {
+            self.lim_env = 0.0; // no denormals in silence
         }
         store_max(&ctl.out_peak, peak_out);
     }

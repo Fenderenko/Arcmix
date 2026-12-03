@@ -294,7 +294,7 @@ pub fn set_out_volume(vol: Option<i32>, mute: Option<bool>) {
                 }
             }
         }
-        e.refresh_out();
+        e.refresh_out_vol();
     });
 }
 
@@ -306,7 +306,7 @@ pub fn set_out_volume(vol: Option<i32>, mute: Option<bool>) {
 pub fn set_input(id: &str) {
     let id = id.to_string();
     run(move |e| {
-        let virt = e.en.get().cloned().and_then(|en| com::get_device(&en, &id)).is_some_and(|d| outprio::is_virtual_name(&com::friendly_name(&d)));
+        let virt = e.en.get().cloned().and_then(|en| com::get_device(&en, &id)).is_some_and(|d| com::is_virtual_dev(&d, &id, &com::friendly_name(&d)));
         let keep = !virt && (fx_mic_on() || e.en.get().is_some_and(|en| cable_is_default_mic(en)));
         let ok = !keep && com::set_default_endpoint(&id);
         if ok {
@@ -572,16 +572,18 @@ pub struct Engine {
     moved: HashSet<String>,
     /// apps found on the wrong side of a hardware ChatMix last time ("m:" chat on Game, "c:" on Chat)
     hw_prev: HashSet<String>,
+    /// session managers of the playback devices, kept between applies (com::sessions)
+    sess_mgrs: com::SessMgrs,
 }
 
 pub(crate) static SELF_PID: LazyLock<u32> = LazyLock::new(std::process::id);
 /// The app's own sound among sessions ("listen to yourself", microphone sounds).
 pub(crate) const SELF_EXE: &str = "arcmix.exe";
 
-/// Apps that play the already mixed sound of others (Windows effects, Sonar): their level is the
-/// level of all sound, not their own.
+/// Apps that play the already mixed sound of others (Sonar): their level is the level of all sound, not
+/// their own. (audiodg.exe is skipped in apply before this.)
 fn mixes_others(exe: &str) -> bool {
-    exe == "audiodg.exe" || exe == "steelseriessonar.exe"
+    exe == "steelseriessonar.exe"
 }
 
 fn engine_loop(rx: Receiver<Msg>) {
@@ -615,6 +617,7 @@ fn engine_loop(rx: Receiver<Msg>) {
         comm_ours: String::new(),
         moved: HashSet::new(),
         hw_prev: HashSet::new(),
+        sess_mgrs: com::SessMgrs::default(),
     };
     util::safely("audio start", || {
         e.refresh_mic();
@@ -685,7 +688,13 @@ fn engine_loop(rx: Receiver<Msg>) {
         }
         if dev_due.is_some_and(|t| now >= t) {
             dev_due = None;
+            // first: the lists kept by the generation (sessions, the "Chat" device, ducking) are taken anew below
+            DEV_GEN.fetch_add(1, Ordering::AcqRel);
             util::safely("devices", || {
+                // the same id may stand for a new device object (the audio service restarted): watches anew
+                e.drop_out_vol();
+                e.rewatch_win_calls();
+                e.detect_hw_chatmix(); // a headset with a "Chat" device may have come or gone
                 e.refresh_out();
                 e.refresh_outs(false);
                 e.listen_look(true); // the cable may have come, gone or got a new id
@@ -695,7 +704,6 @@ fn engine_loop(rx: Receiver<Msg>) {
             // the cable of microphone processing may have come or gone (installed, switched on in Windows):
             // the next router::sync looks again (the same state does nothing)
             FX_RECHECK.store(true, Ordering::Relaxed);
-            DEV_GEN.fetch_add(1, Ordering::AcqRel);
         }
         if start_due.is_some_and(|t| now >= t) {
             start_due = None;
@@ -809,10 +817,12 @@ impl Engine {
         let mut hw_now: HashSet<String> = HashSet::new();
         let mut to_chat: Vec<String> = Vec::new();
         let mut miss: Vec<String> = Vec::new();
-        let sessions = match self.en.get().map(com::sessions) {
+        let dgen = dev_generation();
+        let sessions = match self.en.get().cloned().map(|en| com::sessions(&en, &mut self.sess_mgrs, dgen)) {
             Some(Some(s)) => s,
             Some(None) => {
                 self.en.reset(); // try to create it anew next time
+                self.sess_mgrs = com::SessMgrs::default();
                 Vec::new()
             }
             None => Vec::new(),
@@ -1115,22 +1125,30 @@ impl Engine {
     }
 
     pub(crate) fn refresh_mic(&mut self) {
-        let c = config::get();
+        let (mic_dev, volmem) = config::with(|c| (c.mic_dev.clone(), c.on("volmem")));
         let mut mi = MicInfo::default();
         let mut log_held = None;
+        let mut save_level = None;
         let hold_log = self.mic_hold_log;
-        let r = self.with_mic(&c.mic_dev, |epv, name, dev_id| unsafe {
+        let r = self.with_mic(&mic_dev, |epv, name, dev_id| unsafe {
             let v = epv.GetMasterVolumeLevelScalar().unwrap_or(0.0);
             let m = epv.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             mi.name = name.to_string();
             mi.level = (v * 100.0).round() as i32;
             mi.mute = m;
             mi.cont = btbatt::endpoint_container(dev_id);
-            if !c.on("volmem") {
+            if !volmem {
                 return;
             }
             // the mic volume was changed by someone else (Windows, auto gain in Discord…) — ours back
-            let want = c.mic_levels.get(dev_id).copied().unwrap_or(100);
+            let Some(want) = config::with(|c| c.mic_levels.get(dev_id).copied()) else {
+                // nothing saved for this microphone yet: its current volume becomes the one held (not a
+                // silent 0 %: nothing is held until a level is set)
+                if !dev_id.is_empty() && mi.level > 0 {
+                    save_level = Some((dev_id.to_string(), mi.level));
+                }
+                return;
+            };
             if mi.level != want {
                 let _ = epv.SetMasterVolumeLevelScalar(want as f32 / 100.0, std::ptr::null());
                 if hold_log.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(60)) {
@@ -1140,6 +1158,11 @@ impl Engine {
             }
         });
         mi.ok = r.is_some();
+        if let Some((id, level)) = save_level {
+            config::set_later(|c| {
+                c.mic_levels.entry(id).or_insert(level);
+            });
+        }
         if let Some((was, want)) = log_held {
             self.mic_hold_log = Some(Instant::now());
             logf!("mic: volume was changed to {was}% outside the app — back to {want}%");

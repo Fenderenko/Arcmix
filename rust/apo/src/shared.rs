@@ -78,7 +78,7 @@ pub const LEVEL_MAX: u32 = 3;
 const HEAD: usize = 16;
 pub const CURVES_SIZE: usize = HEAD + ENTRIES * std::mem::size_of::<Entry>();
 /// live.bin: per endpoint a key (8 bytes) and a tick (4) with padding (4).
-const LIVE_ITEM: usize = 16;
+pub const LIVE_ITEM: usize = 16;
 
 #[allow(dead_code)] // used by the app
 pub fn encode_curves(entries: &[Entry], level: u32) -> Vec<u8> {

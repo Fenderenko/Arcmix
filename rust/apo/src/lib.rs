@@ -225,8 +225,9 @@ struct St {
     locked: bool,
     /// 32-bit float: processed; anything else passes unchanged
     float: bool,
-    /// bytes of one frame (for copying between separate buffers)
+    /// bytes of one output frame and of one input frame (for copying between separate buffers)
     frame_bytes: usize,
+    in_bytes: usize,
     /// the seqlock value of the curve in use (odd: none yet)
     seq: u32,
     on: bool,
@@ -243,7 +244,12 @@ struct St {
     lev: u32,
     env: f64,
     lv: Leveller,
+    /// the levelling gain reached at the end of the last step (< 0: none yet)
+    g: f64,
 }
+
+/// Frames per step of the levelling gain: worked out once per step, ramped linearly within it.
+const LEV_STEP: usize = 32;
 
 /// A loudness target of the levelling (a compressor with a soft knee, then a soft ceiling below 0 dBFS).
 #[derive(Clone, Copy, Default)]
@@ -317,7 +323,7 @@ impl Inner {
 
 impl St {
     fn new() -> St {
-        St { guid: [0; GUID_LEN], key: 0, ch: 2, rate: 48000.0, locked: false, float: false, frame_bytes: 0, seq: 1, on: false, pre: 1.0, n: 0, co: [Coef::default(); BANDS], z: [[[0.0; 2]; BANDS]; MAXCH], slot: ENTRIES, stamp: 0, inner: None, lev: 0, env: 0.0, lv: Leveller::default() }
+        St { guid: [0; GUID_LEN], key: 0, ch: 2, rate: 48000.0, locked: false, float: false, frame_bytes: 0, in_bytes: 0, seq: 1, on: false, pre: 1.0, n: 0, co: [Coef::default(); BANDS], z: [[[0.0; 2]; BANDS]; MAXCH], slot: ENTRIES, stamp: 0, inner: None, lev: 0, env: 0.0, lv: Leveller::default(), g: -1.0 }
     }
 
     /// Takes a new curve from the app when there is one (seqlock).
@@ -401,6 +407,14 @@ impl St {
                     *s = if x.abs() < 1e-20 { 0.0 } else { x as f32 };
                 }
             }
+            // the filter state decays towards denormals in silence too: flushed once per buffer
+            for zc in self.z[..pch].iter_mut() {
+                for v in zc[..n].iter_mut().flatten() {
+                    if v.abs() < 1e-20 {
+                        *v = 0.0;
+                    }
+                }
+            }
         }
         if mode == 0 {
             return;
@@ -408,19 +422,32 @@ impl St {
         if mode != self.lev {
             self.lev = mode;
             self.lv = Leveller::of(mode, self.rate);
+            self.g = -1.0;
         }
         let lv = self.lv;
-        for frame in buf.chunks_exact_mut(ch) {
-            let peak = frame.iter().take(pch).fold(0f64, |m, s| m.max((*s as f64).abs()));
-            let k = if peak > self.env { lv.att } else { lv.rel };
-            self.env += (peak - self.env) * k;
-            if self.env < 1e-9 {
-                self.env = 0.0;
+        for block in buf.chunks_mut(ch * LEV_STEP) {
+            let frames = block.len() / ch;
+            if frames == 0 {
+                break;
             }
-            let g = 10f64.powf(lv.gain_db(20.0 * (self.env + 1e-9).log10()) / 20.0);
-            for s in frame.iter_mut() {
-                *s = soft_ceiling(*s as f64 * g) as f32;
+            for frame in block.chunks_exact(ch) {
+                let peak = frame.iter().take(pch).fold(0f64, |m, s| m.max((*s as f64).abs()));
+                let k = if peak > self.env { lv.att } else { lv.rel };
+                self.env += (peak - self.env) * k;
+                if self.env < 1e-9 {
+                    self.env = 0.0;
+                }
             }
+            let target = 10f64.powf(lv.gain_db(20.0 * (self.env + 1e-9).log10()) / 20.0);
+            let g0 = if self.g < 0.0 { target } else { self.g };
+            let step = (target - g0) / frames as f64;
+            for (i, frame) in block.chunks_exact_mut(ch).enumerate() {
+                let g = g0 + step * (i + 1) as f64;
+                for s in frame.iter_mut() {
+                    *s = soft_ceiling(*s as f64 * g) as f32;
+                }
+            }
+            self.g = target;
         }
     }
 }
@@ -720,8 +747,12 @@ unsafe extern "system" fn cfg_lock(this: *mut c_void, nin: u32, pin: *const *con
     st.rate = f.fFramesPerSecond as f64;
     st.float = is_float(&f);
     st.frame_bytes = f.dwSamplesPerFrame as usize * f.dwBytesPerSampleContainer as usize;
+    // the input frame for copying without a hosted effect (an unreadable one is taken as the output's)
+    let fi = unsafe { &**pin }.pFormat.as_ref().and_then(plain_format);
+    st.in_bytes = fi.map_or(st.frame_bytes, |fi| fi.dwSamplesPerFrame as usize * fi.dwBytesPerSampleContainer as usize);
     st.z = [[[0.0; 2]; BANDS]; MAXCH];
     st.seq = 1; // the curve is read again for this rate
+    st.lev = 0; // the levelling is set up again for this rate
     if !st.locked {
         st.locked = true;
         LOCKED.fetch_add(1, Ordering::AcqRel);
@@ -760,7 +791,21 @@ unsafe extern "system" fn rt_process(this: *mut c_void, nin: u32, pin: *const *c
         o.u32ValidFrameCount = i.u32ValidFrameCount;
         o.u32BufferFlags = i.u32BufferFlags;
         if st.locked && i.pBuffer != 0 && o.pBuffer != 0 && i.pBuffer != o.pBuffer {
-            unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, i.u32ValidFrameCount as usize * st.frame_bytes) };
+            let n = i.u32ValidFrameCount as usize;
+            let (ib, ob) = (st.in_bytes, st.frame_bytes);
+            if ib == ob {
+                unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n * ob) };
+            } else {
+                // frames of different sizes: what fits of each input frame, the rest of the output frame silent
+                let c = ib.min(ob);
+                for k in 0..n {
+                    unsafe {
+                        let d = (o.pBuffer as *mut u8).add(k * ob);
+                        std::ptr::copy_nonoverlapping((i.pBuffer as *const u8).add(k * ib), d, c);
+                        std::ptr::write_bytes(d.add(c), 0, ob - c);
+                    }
+                }
+            }
         }
     }
     let o = unsafe { &mut **pout };

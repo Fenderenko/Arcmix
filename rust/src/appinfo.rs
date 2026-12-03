@@ -19,7 +19,7 @@ use windows::{
         },
         UI::{
             Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW},
-            WindowsAndMessaging::{DestroyIcon, EnumWindows, GetClassNameW, GetIconInfo, GetWindowTextW, GetWindowThreadProcessId, HICON, ICONINFO, IsWindowVisible, PrivateExtractIconsW},
+            WindowsAndMessaging::{DestroyIcon, EnumWindows, GetIconInfo, GetWindowTextW, GetWindowThreadProcessId, HICON, ICONINFO, IsWindowVisible, PrivateExtractIconsW},
         },
     },
     core::{BOOL, HSTRING, PCWSTR},
@@ -295,8 +295,6 @@ pub struct WinInfo {
     pub hwnd: HWND,
     pub pid: u32,
     pub title: String,
-    #[allow(dead_code)]
-    pub class: String,
 }
 
 unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
@@ -307,9 +305,7 @@ unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
         GetWindowThreadProcessId(h, Some(&mut pid));
         let n = GetWindowTextW(h, &mut b);
         let title = String::from_utf16_lossy(&b[..n.max(0) as usize]);
-        let n = GetClassNameW(h, &mut b);
-        let class = String::from_utf16_lossy(&b[..n.max(0) as usize]);
-        out.push(WinInfo { hwnd: h, pid, title, class });
+        out.push(WinInfo { hwnd: h, pid, title });
     }
     TRUE
 }

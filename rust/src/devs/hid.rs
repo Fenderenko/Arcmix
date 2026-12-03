@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::{Duration, Instant},
@@ -21,9 +21,12 @@ use windows::{
             },
             HumanInterfaceDevice::{HIDP_CAPS, HidD_FreePreparsedData, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData, HidD_SetFeature, HidP_GetCaps, PHIDP_PREPARSED_DATA},
         },
-        Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE},
-        Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile},
-        System::IO::CancelIoEx,
+        Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0},
+        Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile},
+        System::{
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
     },
     core::{GUID, HSTRING},
 };
@@ -72,6 +75,54 @@ fn open(path: &str, access: u32) -> Option<H> {
 
 fn open_rw(path: &str) -> Option<H> {
     open(path, GENERIC_READ.0 | GENERIC_WRITE.0)
+}
+
+/// A handle for output reports: writes on it can be waited for with a timeout and cancelled.
+fn open_ov(path: &str) -> Option<H> {
+    unsafe { CreateFileW(&HSTRING::from(path), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None) }.ok().map(H)
+}
+
+/// How long a report write may take before it is cancelled.
+const WRITE_WAIT_MS: u32 = 1500;
+
+enum WriteErr {
+    Failed(String),
+    /// not completed in WRITE_WAIT_MS, cancelled
+    Timeout,
+}
+
+impl WriteErr {
+    fn text(self) -> String {
+        match self {
+            WriteErr::Failed(s) => s,
+            WriteErr::Timeout => "write did not complete".into(),
+        }
+    }
+}
+
+/// Writes a report through an overlapped handle (open_ov) on the caller's thread: waits up to
+/// WRITE_WAIT_MS, then cancels the write.
+fn write_ov(h: HANDLE, buf: Vec<u8>) -> Result<(), WriteErr> {
+    let ev = H(unsafe { CreateEventW(None, true, false, None) }.map_err(|e| WriteErr::Failed(e.to_string()))?);
+    // boxed: a write the driver never gives back keeps its OVERLAPPED and buffer (leaked, never freed under it)
+    let mut io = Box::new((OVERLAPPED { hEvent: ev.0, ..Default::default() }, buf));
+    let (ov, data) = &mut *io;
+    if let Err(e) = unsafe { WriteFile(h, Some(data.as_slice()), None, Some(ov as *mut OVERLAPPED)) } {
+        if e.code() != ERROR_IO_PENDING.to_hresult() {
+            return Err(WriteErr::Failed(e.to_string()));
+        }
+    }
+    if unsafe { WaitForSingleObject(ev.0, WRITE_WAIT_MS) } == WAIT_OBJECT_0 {
+        let mut n = 0u32;
+        return unsafe { GetOverlappedResult(h, ov as *const OVERLAPPED, &mut n, false) }.map_err(|e| WriteErr::Failed(e.to_string()));
+    }
+    let _ = unsafe { CancelIoEx(h, Some(ov as *const OVERLAPPED)) };
+    if unsafe { WaitForSingleObject(ev.0, 1000) } != WAIT_OBJECT_0 {
+        // the cancel did not complete: the driver may still write into these
+        std::mem::forget(ev);
+        let _ = Box::leak(io);
+    }
+    Err(WriteErr::Timeout)
 }
 
 /// All HID interfaces of SteelSeries (VID 0x1038) with the interface number and capabilities.
@@ -139,24 +190,30 @@ fn find_arctis(all: &[HidIface]) -> (Option<HidIface>, Option<HidIface>) {
     (m3, m5)
 }
 
+/// Writes to the native receiver that timed out in a row (3 — its session reopens).
+static WRITE_STUCK: AtomicU32 = AtomicU32::new(0);
+
 /// Sends a report (data[0] — the report number, 0) through a handle of its own; a stuck write is
-/// given up after 1.5 s.
+/// cancelled after 1.5 s.
 pub fn write_report(hi: &HidIface, data: &[u8]) -> bool {
     let n = hi.out_len as usize;
     if n < data.len() {
         return false;
     }
-    let Some(h) = open_rw(&hi.path) else { return false };
+    let Some(h) = open_ov(&hi.path) else { return false };
     let mut buf = vec![0u8; n];
     buf[..data.len()].copy_from_slice(data);
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut w = 0u32;
-        let ok = unsafe { WriteFile(h.0, Some(&buf), Some(&mut w), None) }.is_ok();
-        drop(h); // closed here: even if the write hung and nobody waits any more
-        let _ = tx.send(ok);
-    });
-    rx.recv_timeout(Duration::from_millis(1500)).unwrap_or(false)
+    match write_ov(h.0, buf) {
+        Ok(()) => {
+            WRITE_STUCK.store(0, Ordering::Relaxed);
+            true
+        }
+        Err(WriteErr::Timeout) => {
+            WRITE_STUCK.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        Err(WriteErr::Failed(_)) => false,
+    }
 }
 
 /// The reading handles of a session, so that it can stop them when it gives way to another receiver (a
@@ -195,6 +252,9 @@ fn read_reports(hi: &HidIface, readers: &Readers, mut f: impl FnMut(&[u8])) -> b
     };
     let raw = h.0.0 as isize;
     readers.handles.lock().unwrap().push(raw);
+    // out of the list before the handle closes (declared after it, dropped first), a panic in `f` too:
+    // Readers::stop never cancels a closed one
+    let _listed = Listed(readers, raw);
     let n = if hi.in_len < 8 { 65 } else { hi.in_len as usize };
     let mut buf = vec![0u8; n];
     let r = loop {
@@ -210,10 +270,16 @@ fn read_reports(hi: &HidIface, readers: &Readers, mut f: impl FnMut(&[u8])) -> b
         }
         f(&buf[..got as usize]);
     };
-    // out of the list before the handle closes: Readers::stop never cancels a closed one
-    readers.handles.lock().unwrap().retain(|x| *x != raw);
-    drop(h);
     r
+}
+
+/// A reading handle in Readers::handles while it is open.
+struct Listed<'a>(&'a Readers, isize);
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.0.handles.lock().unwrap_or_else(|p| p.into_inner()).retain(|x| *x != self.1);
+    }
 }
 
 // ---------- several receivers: each has a session of its own ----------
@@ -231,7 +297,7 @@ static RESCAN: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 pub fn prefer(c: Option<[u8; 16]>) {
     *PREFER.lock().unwrap() = c;
     if headset::choose(c) {
-        util::post_ui(crate::WM_HID, 0);
+        headset::post_changed();
     }
 }
 
@@ -247,8 +313,8 @@ fn clamp_pct(v: i32) -> i32 {
 }
 
 fn notify() {
-    headset::choose(*PREFER.lock().unwrap());
-    util::post_ui(crate::WM_HID, 0);
+    headset::choose(*PREFER.lock().unwrap_or_else(|p| p.into_inner()));
+    headset::post_changed();
 }
 
 // ---------- the current headset (for commands from the window) ----------
@@ -274,7 +340,7 @@ pub fn generic() -> Option<Arc<GenDev>> {
 /// How often the headset is asked for its state: more often for output auto-switching, so that
 /// switching the headset on or off is noticed in a few seconds.
 fn status_every() -> Duration {
-    if config::get().auto_switch { Duration::from_secs(4) } else { Duration::from_secs(45) }
+    if config::with(|c| c.auto_switch) { Duration::from_secs(4) } else { Duration::from_secs(45) }
 }
 
 static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -413,6 +479,8 @@ pub fn hid_loop() {
         Default::default()
     });
     let mut devs: Option<Vec<DevConfig>> = None;
+    // the wait between searches while no receiver is talked to: 3 s, doubling up to 60 s; back to 3 s on RESCAN
+    let mut idle = Duration::from_secs(3);
     loop {
         let (nr, gr) = (RUN_NATIVE.load(Ordering::Acquire), RUN_GENERIC.load(Ordering::Acquire));
         if !nr || !gr {
@@ -420,7 +488,10 @@ pub fn hid_loop() {
             if !nr && let (Some(st), Some(mix)) = find_arctis(&all) {
                 RUN_NATIVE.store(true, Ordering::Release);
                 std::thread::spawn(move || {
-                    run_native(mix, st);
+                    // a panic ends the session too (SessionEnd cleans up); found again after a pause, not in a loop
+                    if !util::safely("headset session", || run_native(mix, st)) {
+                        std::thread::sleep(Duration::from_secs(10));
+                    }
                     RUN_NATIVE.store(false, Ordering::Release);
                     rescan();
                 });
@@ -440,7 +511,9 @@ pub fn hid_loop() {
                     devs = None;
                     RUN_GENERIC.store(true, Ordering::Release);
                     std::thread::spawn(move || {
-                        run_generic(Arc::new(g));
+                        if !util::safely("headset session", || run_generic(Arc::new(g))) {
+                            std::thread::sleep(Duration::from_secs(10));
+                        }
                         RUN_GENERIC.store(false, Ordering::Release);
                         rescan();
                     });
@@ -449,17 +522,40 @@ pub fn hid_loop() {
         }
         // a new audio device or an ended session wakes the search; while a receiver is talked to,
         // another one is looked for rarely otherwise
-        let wait = if RUN_NATIVE.load(Ordering::Acquire) || RUN_GENERIC.load(Ordering::Acquire) { Duration::from_secs(30) } else { Duration::from_secs(3) };
+        let busy = RUN_NATIVE.load(Ordering::Acquire) || RUN_GENERIC.load(Ordering::Acquire);
+        let wait = if busy { Duration::from_secs(30) } else { idle };
         let (m, c) = &RESCAN;
-        let g = m.lock().unwrap();
-        let (mut g, _) = c.wait_timeout_while(g, wait, |r| !*r).unwrap();
+        let g = m.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut g, _) = c.wait_timeout_while(g, wait, |r| !*r).unwrap_or_else(|p| p.into_inner());
+        idle = if *g || busy { Duration::from_secs(3) } else { (idle * 2).min(Duration::from_secs(60)) };
         *g = false;
+    }
+}
+
+/// Runs its closure when dropped: a session's cleanup also after a panic of its thread.
+struct SessionEnd<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for SessionEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
 /// The tested Arctis 7+ driver (returns when the connection is lost).
 fn run_native(mix: HidIface, st: HidIface) {
+    let readers = Readers::default();
     headset::open_slot(headset::SLOT_NATIVE);
+    // the reads stop and the receiver's state goes when the session ends, after a panic too
+    let _end = SessionEnd({
+        let rd = readers.clone();
+        move || {
+            rd.stop();
+            *NATIVE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            headset::close_slot(headset::SLOT_NATIVE);
+            notify();
+        }
+    });
+    WRITE_STUCK.store(0, Ordering::Relaxed);
     {
         let mut h = headset::lock_slot(headset::SLOT_NATIVE);
         h.connected = true;
@@ -476,22 +572,24 @@ fn run_native(mix: HidIface, st: HidIface) {
     logf!("headset found: {} (PID {:04x}), mi_05 in={}, mi_03 in={} out={}", native_name(st.pid), st.pid, mix.in_len, st.in_len, st.out_len);
 
     let stop = Arc::new(AtomicBool::new(false));
-    let readers = Readers::default();
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     let last = Arc::new(Mutex::new(None::<(i32, i32)>)); // the dial position (game, chat), once known
     {
         // live ChatMix values
         let (stop, wake, last, rd) = (stop.clone(), wake_tx.clone(), last.clone(), readers.clone());
         std::thread::spawn(move || {
-            read_reports(&mix, &rd, |b| {
-                if b.len() >= 4 && b[1] == 0x45 {
-                    let (g, c) = (clamp_pct(b[2] as i32), clamp_pct(b[3] as i32));
-                    *last.lock().unwrap() = Some((g, c));
-                    let mut h = headset::lock_slot(headset::SLOT_NATIVE);
-                    (h.game, h.chat, h.mix_new) = (g, c, true);
-                    drop(h);
-                    notify();
-                }
+            // a panic ends the session too (stop below)
+            util::safely("headset read", || {
+                read_reports(&mix, &rd, |b| {
+                    if b.len() >= 4 && b[1] == 0x45 {
+                        let (g, c) = (clamp_pct(b[2] as i32), clamp_pct(b[3] as i32));
+                        *last.lock().unwrap() = Some((g, c));
+                        let mut h = headset::lock_slot(headset::SLOT_NATIVE);
+                        (h.game, h.chat, h.mix_new) = (g, c, true);
+                        drop(h);
+                        notify();
+                    }
+                });
             });
             stop.store(true, Ordering::Release);
             let _ = wake.send(());
@@ -504,48 +602,55 @@ fn run_native(mix: HidIface, st: HidIface) {
             let mut last_status = String::new();
             // the previous frame had the headset on and its data known
             let mut was_on = false;
-            read_reports(&stc, &rd, |b| {
-                if b.len() >= 7 && b[1] == 0xb0 {
-                    let s = b[..b.len().min(8)].iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
-                    if s != last_status {
-                        logf!("status: {s}");
-                        last_status = s;
+            util::safely("headset read", || {
+                read_reports(&stc, &rd, |b| {
+                    if b.len() >= 7 && b[1] == 0xb0 {
+                        let s = b[..b.len().min(8)].iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+                        if s != last_status {
+                            logf!("status: {s}");
+                            last_status = s;
+                        }
+                        // ff ff in place of the dial: the receiver has nothing from the headset yet (right after it
+                        // is found or the headset comes on, e.g. 03 00 00 ff ff); its battery byte reads 0 there,
+                        // so the battery and the dial wait for a frame with data
+                        let known = !(b[5] == 0xff && b[6] == 0xff);
+                        let (g, c) = (clamp_pct(b[5] as i32), clamp_pct(b[6] as i32));
+                        let mut l = last.lock().unwrap();
+                        let mut h = headset::lock_slot(headset::SLOT_NATIVE);
+                        let before = (h.powered, h.batt_pct, h.charging, h.have_batt, h.game, h.chat, h.mix_new);
+                        let was = h.powered;
+                        h.powered = b[2] == 3; // 3 — connected (0..2 — not connected / searching)
+                        if h.powered && (EQ_NEED.swap(false, Ordering::Relaxed) || !was) {
+                            // found or switched on: the headset starts with the curve from its flash
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(1000));
+                                reapply_eq();
+                            });
+                        }
+                        if known {
+                            h.batt_pct = (b[3] as i32).min(4) * 25;
+                            h.charging = b[4] == 1;
+                            h.have_batt = true;
+                        }
+                        // the status repeats the dial position, but a dial resting near the middle reads a few
+                        // points off every time (100/91, 99/100…): it gives the position only until the dial
+                        // reports itself, and again when the headset comes on; turning it sends its own frames
+                        let on = h.powered && known;
+                        let fresh = l.is_none() || !was_on;
+                        was_on = on;
+                        if on && fresh && *l != Some((g, c)) {
+                            (h.game, h.chat, h.mix_new) = (g, c, true);
+                            *l = Some((g, c));
+                        }
+                        // the status is asked for every few seconds and mostly repeats: the window and the tray hear of changes only
+                        let changed = before != (h.powered, h.batt_pct, h.charging, h.have_batt, h.game, h.chat, h.mix_new);
+                        drop(h);
+                        drop(l);
+                        if changed {
+                            notify();
+                        }
                     }
-                    // ff ff in place of the dial: the receiver has nothing from the headset yet (right after it
-                    // is found or the headset comes on, e.g. 03 00 00 ff ff); its battery byte reads 0 there,
-                    // so the battery and the dial wait for a frame with data
-                    let known = !(b[5] == 0xff && b[6] == 0xff);
-                    let (g, c) = (clamp_pct(b[5] as i32), clamp_pct(b[6] as i32));
-                    let mut l = last.lock().unwrap();
-                    let mut h = headset::lock_slot(headset::SLOT_NATIVE);
-                    let was = h.powered;
-                    h.powered = b[2] == 3; // 3 — connected (0..2 — not connected / searching)
-                    if h.powered && (EQ_NEED.swap(false, Ordering::Relaxed) || !was) {
-                        // found or switched on: the headset starts with the curve from its flash
-                        std::thread::spawn(|| {
-                            std::thread::sleep(Duration::from_millis(1000));
-                            reapply_eq();
-                        });
-                    }
-                    if known {
-                        h.batt_pct = (b[3] as i32).min(4) * 25;
-                        h.charging = b[4] == 1;
-                        h.have_batt = true;
-                    }
-                    // the status repeats the dial position, but a dial resting near the middle reads a few
-                    // points off every time (100/91, 99/100…): it gives the position only until the dial
-                    // reports itself, and again when the headset comes on; turning it sends its own frames
-                    let on = h.powered && known;
-                    let fresh = l.is_none() || !was_on;
-                    was_on = on;
-                    if on && fresh && *l != Some((g, c)) {
-                        (h.game, h.chat, h.mix_new) = (g, c, true);
-                        *l = Some((g, c));
-                    }
-                    drop(h);
-                    drop(l);
-                    notify();
-                }
+                });
             });
             stop.store(true, Ordering::Release);
             let _ = wake.send(());
@@ -556,6 +661,11 @@ fn run_native(mix: HidIface, st: HidIface) {
     while !stop.load(Ordering::Acquire) {
         if !write_report(&st, &[0, 0xb0]) {
             logf!("status request failed");
+            // the receiver takes no reports: opened again (as after unplugging)
+            if WRITE_STUCK.load(Ordering::Relaxed) >= 3 {
+                logf!("headset writes do not complete, reopening");
+                break;
+            }
         }
         match wake_rx.recv_timeout(status_every()) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
@@ -565,9 +675,7 @@ fn run_native(mix: HidIface, st: HidIface) {
     readers.stop();
     std::thread::sleep(Duration::from_secs(1));
     logf!("lost connection to headset, searching again");
-    *NATIVE.lock().unwrap() = None;
-    headset::close_slot(headset::SLOT_NATIVE);
-    notify();
+    // SessionEnd: NATIVE, the slot, notify
 }
 
 
@@ -746,7 +854,12 @@ impl GenDev {
 /// The session thread state of a described headset.
 pub struct Session {
     pub g: Arc<GenDev>,
+    /// handles for feature reports (synchronous)
     wh: HashMap<String, H>,
+    /// handles for output reports (overlapped: a stuck write is cancelled)
+    ow: HashMap<String, H>,
+    /// writes in a row that timed out (3 — the session ends and the receiver is opened again)
+    stuck: u8,
     /// the collection the last write went through
     ok_out: usize,
     rx: Receiver<Msg>,
@@ -780,50 +893,59 @@ fn label_state(v: &FVal) -> Option<bool> {
 }
 
 impl Session {
-    fn write_to(&self, x: &HidIface, payload: &[u8], feature: bool) -> Result<(), String> {
-        let h = self.wh.get(&x.path).ok_or("collection not open")?;
+    fn write_to(&self, x: &HidIface, payload: &[u8], feature: bool) -> Result<(), WriteErr> {
+        let closed = || WriteErr::Failed("collection not open".into());
         if feature {
+            let h = self.wh.get(&x.path).ok_or_else(closed)?;
             let n = x.feat_len as usize;
             if n == 0 {
-                return Err("no feature reports".into());
+                return Err(WriteErr::Failed("no feature reports".into()));
             }
             let mut buf = vec![0u8; n];
             let k = payload.len().min(n);
             buf[..k].copy_from_slice(&payload[..k]);
-            return if unsafe { HidD_SetFeature(h.0, buf.as_ptr() as *const c_void, n as u32) } { Ok(()) } else { Err("HidD_SetFeature failed".into()) };
+            return if unsafe { HidD_SetFeature(h.0, buf.as_ptr() as *const c_void, n as u32) } { Ok(()) } else { Err(WriteErr::Failed("HidD_SetFeature failed".into())) };
         }
         let n = x.out_len as usize;
         if n == 0 {
-            return Err("no output reports".into());
+            return Err(WriteErr::Failed("no output reports".into()));
         }
+        let h = self.ow.get(&x.path).ok_or_else(closed)?;
         let mut buf = vec![0u8; n];
         let k = payload.len().min(n);
         buf[..k].copy_from_slice(&payload[..k]);
-        let raw = h.0.0 as isize;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut w = 0u32;
-            let r = unsafe { WriteFile(HANDLE(raw as *mut _), Some(&buf), Some(&mut w), None) };
-            let _ = tx.send(r.map_err(|e| e.to_string()));
-        });
-        rx.recv_timeout(Duration::from_millis(1500)).unwrap_or(Err("write did not complete".into()))
+        write_ov(h.0, buf)
     }
 
     /// The collection that worked last time first, then the rest.
     fn write(&mut self, payload: &[u8], feature: bool) -> Result<(), String> {
         let mut last = Err("no writable collection".to_string());
-        let n = self.g.outs.len();
+        let mut timed_out = false;
+        let g = self.g.clone();
+        let n = g.outs.len();
         for k in 0..n {
             let i = (self.ok_out + k) % n;
-            match self.write_to(&self.g.outs[i], payload, feature) {
-                Err(e) => last = Err(e),
+            match self.write_to(&g.outs[i], payload, feature) {
+                Err(e) => {
+                    timed_out |= matches!(e, WriteErr::Timeout);
+                    last = Err(e.text());
+                }
                 Ok(()) => {
+                    self.stuck = 0;
                     if i != self.ok_out {
-                        logf!("writing via collection {:04x} (mi_{:02x})", self.g.outs[i].usage_page, self.g.outs[i].mi);
+                        logf!("writing via collection {:04x} (mi_{:02x})", g.outs[i].usage_page, g.outs[i].mi);
                         self.ok_out = i;
                     }
                     return Ok(());
                 }
+            }
+        }
+        // the receiver takes no reports: the session ends and it is opened again (as after unplugging)
+        if timed_out {
+            self.stuck = self.stuck.saturating_add(1);
+            if self.stuck >= 3 && !self.lost {
+                logf!("{}: writes do not complete, reopening", g.name);
+                self.lost = true;
             }
         }
         last
@@ -859,6 +981,11 @@ impl Session {
     /// A request and its answer (the answer repeats the first 2 bytes of the request).
     fn read_api(&mut self, api: &str) -> Result<HashMap<String, FVal>, String> {
         let (req, op) = self.g.cfg.prepare_read(api)?;
+        if req.is_empty() {
+            return Err(format!("empty request {api}"));
+        }
+        // the answer repeats the first 2 bytes of the request (1 when the request is that short)
+        let head = req.len().min(2);
         if op.transport == "HID_FEATURE" {
             self.write(&req, true)?;
             for x in self.g.outs.iter().filter(|x| x.feat_len > 0) {
@@ -879,7 +1006,7 @@ impl Session {
         for _ in 0..8 {
             match self.rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Msg::Report(r)) => {
-                    if r.len() >= 2 && r[0] == req[0] && r[1] == req[1] {
+                    if r.len() >= 2 && r[..head] == req[..head] {
                         return self.g.cfg.deserialize(api, &r);
                     }
                     self.handle_report(&r);
@@ -1185,10 +1312,29 @@ impl Session {
 fn run_generic(g: Arc<GenDev>) {
     let (tx, rx) = mpsc::channel::<Msg>();
     *g.tx.lock().unwrap() = Some(tx.clone());
-    let mut s = Session { g: g.clone(), wh: HashMap::new(), ok_out: 0, rx, pending: VecDeque::new(), inited: false, last_init: Instant::now(), lost: false, partial_logged: false, silent: HashMap::new(), eq_sent: None };
+    let mut s = Session {
+        g: g.clone(),
+        wh: HashMap::new(),
+        ow: HashMap::new(),
+        stuck: 0,
+        ok_out: 0,
+        rx,
+        pending: VecDeque::new(),
+        inited: false,
+        last_init: Instant::now(),
+        lost: false,
+        partial_logged: false,
+        silent: HashMap::new(),
+        eq_sent: None,
+    };
     for x in &g.outs {
         if let Some(h) = open_rw(&x.path) {
             s.wh.insert(x.path.clone(), h);
+            if x.out_len > 0
+                && let Some(h) = open_ov(&x.path)
+            {
+                s.ow.insert(x.path.clone(), h);
+            }
         }
     }
     if s.wh.is_empty() {
@@ -1209,7 +1355,20 @@ fn run_generic(g: Arc<GenDev>) {
         g.cmd.feat_len,
         cols.join(", ")
     );
+    let readers = Readers::default();
     headset::open_slot(headset::SLOT_GENERIC);
+    // the reads stop and the receiver's state goes when the session ends, after a panic too
+    let end = SessionEnd({
+        let (rd, g) = (readers.clone(), g.clone());
+        move || {
+            rd.stop();
+            logf!("lost connection to {}", g.name);
+            *g.tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *GENERIC.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            headset::close_slot(headset::SLOT_GENERIC);
+            notify();
+        }
+    });
     {
         let mut h = headset::lock_slot(headset::SLOT_GENERIC);
         (h.connected, h.powered) = (true, true);
@@ -1222,7 +1381,6 @@ fn run_generic(g: Arc<GenDev>) {
     *GENERIC.lock().unwrap() = Some(g.clone());
     notify();
 
-    let readers = Readers::default();
     for x in g.ins.clone() {
         let (tx, rd) = (tx.clone(), readers.clone());
         std::thread::spawn(move || {
@@ -1268,7 +1426,10 @@ fn run_generic(g: Arc<GenDev>) {
             }
             continue;
         }
-        let due = next_quick.iter().copied().fold(next_tick, Instant::min);
+        // only the quick reads that would run wake the loop: none before init, the on-only ones not while the headset is off
+        let on = headset::lock_slot(headset::SLOT_GENERIC).powered;
+        let live = |(e, _, on_only): &(super::engine::DevReadEntry, Duration, bool)| s.inited && (on || !on_only) && s.silent.get(&e.strukt).is_none_or(|n| *n < 3);
+        let due = quick.iter().zip(&next_quick).filter(|(q, _)| live(q)).map(|(_, t)| *t).fold(next_tick, Instant::min);
         match s.rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
             Ok(Msg::Report(r)) => {
                 s.handle_report(&r);
@@ -1292,12 +1453,7 @@ fn run_generic(g: Arc<GenDev>) {
             }
         }
     }
-    readers.stop();
-    logf!("lost connection to {}", g.name);
-    *g.tx.lock().unwrap() = None;
-    *GENERIC.lock().unwrap() = None;
-    headset::close_slot(headset::SLOT_GENERIC);
-    notify();
+    drop(end); // the reads, GENERIC, the slot
     std::thread::sleep(Duration::from_secs(1));
 }
 

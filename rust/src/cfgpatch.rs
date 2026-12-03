@@ -99,7 +99,7 @@ fn set_b(dst: &mut bool, v: Option<bool>) {
 }
 
 pub fn apply(p: CfgPatch) {
-    config::set(|c| {
+    let changed = config::set_changed(|c| {
         if let Some(t) = &p.theme {
             if config::valid_theme(t) {
                 c.theme = t.clone();
@@ -231,5 +231,10 @@ pub fn apply(p: CfgPatch) {
     if let Some(v) = p.mute_led.filter(|v| (0..=3).contains(v)) {
         dev(0xae, crate::devices::mute_led_value(v));
     }
-    util::post_ui(crate::WM_CFG_CHG, 0);
+    // unchanged settings (the page sends its colours on every load) need no reapply
+    if changed {
+        util::post_ui(crate::WM_CFG_CHG, 0);
+    } else if p.autostart.is_some() {
+        crate::server::notify_subs(); // autostart lives outside the settings
+    }
 }

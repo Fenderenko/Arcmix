@@ -18,11 +18,8 @@ use std::{
 
 use windows::{
     Win32::{
-        Media::Audio::{
-            AudioSessionStateActive, Endpoints::IAudioMeterInformation, IAudioSessionControl2, IAudioSessionManager2, IAudioVolumeDuckNotification, IAudioVolumeDuckNotification_Impl,
-            eCapture, eRender,
-        },
-        System::Com::{CLSCTX_ALL, CoTaskMemFree},
+        Media::Audio::{AudioSessionStateActive, Endpoints::IAudioMeterInformation, IAudioSessionManager2, IAudioVolumeDuckNotification, IAudioVolumeDuckNotification_Impl, eRender},
+        System::Com::CLSCTX_ALL,
     },
     core::{Interface, PCWSTR, implement},
 };
@@ -58,6 +55,8 @@ pub(super) struct Activity {
     pub next: Option<Instant>,
     db: Vec<f64>,
     direct: Vec<bool>,
+    /// act_step working table (20 times a second) — kept, no new allocations
+    by_pid: HashMap<u32, f64>,
 }
 
 impl Activity {
@@ -105,14 +104,14 @@ impl Engine {
         let n = a.meters.len();
         a.db.resize(n, -120.0);
         a.direct.resize(n, false);
-        let mut by_pid: HashMap<u32, f64> = HashMap::new();
+        a.by_pid.clear();
         for i in 0..n {
             let m = &a.meters[i];
             a.db[i] = -120.0;
             a.direct[i] = false;
             let pm = self.pm.get(m.pid).filter(|_| m.cat == "chat");
             if let Some(pm) = pm {
-                a.db[i] = *by_pid.entry(m.pid).or_insert_with(|| pm.take(1));
+                a.db[i] = *a.by_pid.entry(m.pid).or_insert_with(|| pm.take(1));
                 a.direct[i] = true; // the level is from the app's own sound, not the session meter
             } else if let Ok(v) = unsafe { m.meter.GetPeakValue() } {
                 a.db[i] = if v > 1e-6 { 20.0 * (v as f64).log10() } else { -120.0 };
@@ -147,7 +146,12 @@ impl Engine {
                 }
             }
             if !copied {
-                a.last.insert(m.exe.clone(), now);
+                match a.last.get_mut(&m.exe) {
+                    Some(t) => *t = now,
+                    None => {
+                        a.last.insert(m.exe.clone(), now);
+                    }
+                }
             }
         }
         if a.hist.len() > 128 {
@@ -155,12 +159,23 @@ impl Engine {
         }
         a.last.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
         // who is audible now; the table changes only when something changed (the window reads it)
-        let loud_now: Vec<&String> = a.last.iter().filter(|(_, t)| now.duration_since(**t) < ACT_HOLD).map(|(k, _)| k).collect();
+        let loud = |t: &Instant| now.duration_since(*t) < ACT_HOLD;
         let changed = {
             let mut sh = shared();
-            let changed = loud_now.len() != sh.loud.len() || loud_now.iter().any(|e| !sh.loud.contains(*e));
+            let mut n = 0;
+            let mut changed = false;
+            for (k, t) in &a.last {
+                if loud(t) {
+                    n += 1;
+                    if !sh.loud.contains(k) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            changed |= n != sh.loud.len();
             if changed {
-                sh.loud = loud_now.into_iter().cloned().collect();
+                sh.loud = a.last.iter().filter(|(_, t)| loud(t)).map(|(k, _)| k.clone()).collect();
             }
             changed
         };
@@ -202,16 +217,41 @@ impl Engine {
                 let _ = mgr.UnregisterDuckNotification(obj);
             }
         }
+        if id != w.dev {
+            // the end of a call on the old device is never reported here
+            let was = CALLS.swap(0, Ordering::Relaxed) > 0;
+            WHO.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            if was {
+                server::notify_subs();
+            }
+        }
         w.dev = id.clone();
         let Some(dev) = com::get_device(&en, &id) else { return };
         let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else { return };
         let obj = w.obj.get_or_insert_with(|| DuckNotify.into()).clone();
         // NULL — all notifications
         if let Err(e) = unsafe { mgr.RegisterDuckNotification(PCWSTR::null(), &obj) } {
-            logf!("windows: RegisterDuckNotification {e}");
+            // retried every tick: logged once per device
+            if w.err_dev != id {
+                logf!("windows: RegisterDuckNotification {e}");
+                w.err_dev = id;
+            }
             return;
         }
+        w.err_dev.clear();
         w.mgr = Some(mgr);
+    }
+
+    /// The devices changed: the registration is made anew on the same device too (its session manager may
+    /// be dead after the audio service restarted).
+    pub(super) fn rewatch_win_calls(&mut self) {
+        let w = &mut self.wincall;
+        if let (Some(mgr), Some(obj)) = (w.mgr.take(), w.obj.as_ref()) {
+            unsafe {
+                let _ = mgr.UnregisterDuckNotification(obj);
+            }
+        }
+        self.watch_win_calls();
     }
 }
 
@@ -247,7 +287,6 @@ fn capture_app(en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, id: &str)
             return exe;
         }
     }
-    let _ = eCapture;
     String::new()
 }
 
@@ -263,6 +302,8 @@ pub(super) struct WinCall {
     obj: Option<IAudioVolumeDuckNotification>,
     mgr: Option<IAudioSessionManager2>,
     dev: String,
+    /// the device the registration failure was logged for
+    err_dev: String,
 }
 
 /// "…|\Device\HarddiskVolume3\…\Discord.exe%b{…}" → "Discord.exe".
@@ -310,9 +351,4 @@ pub fn win_call_state() -> super::WinCallJson {
 /// 2 — 50 %, 3 — nothing).
 pub fn win_ducking_pref() -> i32 {
     util::reg_open(r"Software\Microsoft\Multimedia\Audio").and_then(|k| k.dword("UserDuckingPreference")).map(|v| v as i32).unwrap_or(1)
-}
-
-#[allow(dead_code)]
-fn _unused(_: IAudioSessionControl2) {
-    let _ = CoTaskMemFree;
 }

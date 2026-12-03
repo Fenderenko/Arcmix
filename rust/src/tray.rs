@@ -62,6 +62,21 @@ struct Ui {
     /// the charging pulse runs; its phase 0..1
     chg_on: bool,
     chg_phase: f64,
+    /// what the taskbar shows now: the icon's inputs and the tip (unchanged — no NIM_MODIFY)
+    shown: Option<IconParams>,
+    shown_tip: String,
+    /// for the mouse hook, taken while the cursor is over the icon (the hook makes no calls to Explorer and
+    /// no allocations): the icon rectangle and config wheelMode
+    rect: Option<RECT>,
+    wheel: Wheel,
+}
+
+/// What the wheel over the icon does (config wheelMode).
+#[derive(Clone, Copy, PartialEq)]
+enum Wheel {
+    Off,
+    Battery,
+    Balance,
 }
 
 thread_local! {
@@ -70,7 +85,7 @@ thread_local! {
         last_tick: Instant::now(), light_task: false, icon: HICON::default(), icon_size: 16, retries: 0,
         mouse_hook: HHOOK::default(), hover: false, wheel_accum: 0,
         wheel_last: Instant::now(), wheel_toggle: Instant::now() - Duration::from_secs(1),
-        chg_on: false, chg_phase: 0.0,
+        chg_on: false, chg_phase: 0.0, shown: None, shown_tip: String::new(), rect: None, wheel: Wheel::Off,
     });
 }
 
@@ -131,9 +146,8 @@ fn params() -> IconParams {
     })
 }
 
-fn build_icon() -> HICON {
-    let p = params();
-    icon::make_hicon(p.size, &icon::render(&p))
+fn build_icon(p: &IconParams) -> HICON {
+    icon::make_hicon(p.size, &icon::render(p))
 }
 
 fn tip_text() -> String {
@@ -169,17 +183,23 @@ fn swap_icon(ic: HICON) {
 /// Adds the icon. While Windows signs in (autostart) the taskbar may not be ready or busy — then
 /// the call fails and is retried on a timer.
 pub fn add() -> bool {
-    let ic = build_icon();
+    let p = params();
+    let ic = build_icon(&p);
+    let tip = tip_text();
     let mut n = nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
     n.uCallbackMessage = crate::WM_TRAY;
     n.hIcon = ic;
-    util::copy_wide(&mut n.szTip, &tip_text());
+    util::copy_wide(&mut n.szTip, &tip);
     let mut ok = unsafe { Shell_NotifyIconW(NIM_ADD, &n) }.as_bool();
     if !ok {
         // maybe the icon is there already (adding "failed" by timeout but worked)
         ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) }.as_bool();
     }
     swap_icon(ic);
+    ui(|u| {
+        u.shown = ok.then_some(p);
+        u.shown_tip = tip;
+    });
     if !ok {
         logf!("tray icon not added yet, will retry");
     }
@@ -262,13 +282,13 @@ fn sync_charge() {
 pub fn charge_tick() {
     ui(|u| u.chg_phase = (u.chg_phase + 0.1 / 2.4) % 1.0);
     if ui(|u| u.cur_bat > 0.0) {
-        let ic = build_icon();
+        let p = params();
+        let ic = build_icon(&p);
         let mut n = nid(NIF_ICON);
         n.hIcon = ic;
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
-        }
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) }.as_bool();
         swap_icon(ic);
+        ui(|u| u.shown = ok.then_some(p));
     }
 }
 
@@ -292,20 +312,30 @@ pub fn update(with_tip: bool) {
     if ui(|u| if want { u.cur_bat < 1.0 } else { u.cur_bat > 0.0 }) {
         start_anim();
     }
-    let ic = build_icon();
-    let mut fl = NIF_ICON;
-    if with_tip {
-        fl |= NIF_TIP;
+    // the taskbar (Explorer) is asked only when the icon or the tip really changes
+    let p = params();
+    let tip = with_tip.then(tip_text);
+    let (icon_new, tip_new) = ui(|u| (u.shown != Some(p), tip.as_ref().is_some_and(|t| *t != u.shown_tip)));
+    if icon_new || tip_new {
+        let ic = build_icon(&p);
+        let mut fl = NIF_ICON;
+        if tip.is_some() {
+            fl |= NIF_TIP;
+        }
+        let mut n = nid(fl);
+        n.hIcon = ic;
+        if let Some(t) = &tip {
+            util::copy_wide(&mut n.szTip, t);
+        }
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) }.as_bool();
+        swap_icon(ic);
+        ui(|u| {
+            u.shown = ok.then_some(p);
+            if let Some(t) = tip.filter(|_| ok) {
+                u.shown_tip = t;
+            }
+        });
     }
-    let mut n = nid(fl);
-    n.hIcon = ic;
-    if with_tip {
-        util::copy_wide(&mut n.szTip, &tip_text());
-    }
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
-    }
-    swap_icon(ic);
     // the charging pulse follows changes of state, not the frames of an animation
     if with_tip {
         sync_charge();
@@ -318,6 +348,10 @@ pub fn remove() {
         let _ = Shell_NotifyIconW(NIM_DELETE, &n);
     }
     swap_icon(HICON::default());
+    ui(|u| {
+        u.shown = None;
+        u.shown_tip.clear();
+    });
 }
 
 pub fn balloon(title: &str, text: &str, warn: bool) {
@@ -517,29 +551,42 @@ pub fn unhook_mouse() {
 }
 
 /// What the wheel over the icon does (config wheelMode).
-fn wheel_mode() -> String {
-    config::with(|c| c.wheel_mode.clone())
+fn wheel_mode() -> Wheel {
+    config::with(|c| match c.wheel_mode.as_str() {
+        "battery" => Wheel::Battery,
+        "balance" => Wheel::Balance,
+        _ => Wheel::Off,
+    })
 }
 
 /// The cursor is over the icon (Windows reports moves over it) — listen to the wheel.
 pub fn on_hover() {
-    if ui(|u| u.hover) || wheel_mode() == "off" {
+    if ui(|u| u.hover) {
         return;
     }
-    ui(|u| u.hover = true);
+    let mode = wheel_mode();
+    if mode == Wheel::Off {
+        return;
+    }
+    let rect = icon_rect();
+    ui(|u| (u.hover, u.wheel, u.rect) = (true, mode, rect));
     update_mouse_hook();
     unsafe {
         SetTimer(Some(util::main_hwnd()), TIMER_HOVER, 300, None);
     }
 }
 
-/// The cursor left the icon — stop listening to the wheel.
+/// The cursor left the icon — stop listening to the wheel; meanwhile the rectangle and the mode for the hook
+/// stay fresh.
 pub fn hover_tick() {
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    if over_tray(pt) {
+    let rect = icon_rect();
+    let mode = wheel_mode();
+    ui(|u| (u.wheel, u.rect) = (mode, rect));
+    if rect.is_some_and(|r| inside(&r, pt)) {
         return;
     }
     unsafe {
@@ -554,41 +601,39 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> windo
     if code >= 0 {
         let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
         crate::mic::ptt_mouse(wp.0 as u32, info.mouseData);
-        if wp.0 as u32 == WM_MOUSEWHEEL && ui(|u| u.hover) {
-            let mode = wheel_mode();
-            if (mode == "battery" || mode == "balance") && over_tray(info.pt) {
-                let delta = (info.mouseData >> 16) as i16 as i32;
-                let hwnd = util::main_hwnd();
-                ui(|u| {
-                    let now = Instant::now();
-                    if now.duration_since(u.wheel_last) > Duration::from_millis(600) {
-                        u.wheel_accum = 0;
-                    }
-                    u.wheel_last = now;
-                    u.wheel_accum += delta;
-                    if mode == "balance" {
-                        // every wheel click is a 5 % step, like the slider in the window
-                        while u.wheel_accum >= 120 {
-                            u.wheel_accum -= 120;
-                            unsafe {
-                                let _ = PostMessageW(Some(hwnd), crate::WM_WHEEL_BAL, WPARAM(1), LPARAM(0));
-                            }
-                        }
-                        while u.wheel_accum <= -120 {
-                            u.wheel_accum += 120;
-                            unsafe {
-                                let _ = PostMessageW(Some(hwnd), crate::WM_WHEEL_BAL, WPARAM(0), LPARAM(0));
-                            }
-                        }
-                    } else if u.wheel_accum.abs() >= 120 && now.duration_since(u.wheel_toggle) > Duration::from_millis(220) {
-                        u.wheel_accum = 0;
-                        u.wheel_toggle = now;
+        let (hover, mode, rect) = if wp.0 as u32 == WM_MOUSEWHEEL { ui(|u| (u.hover, u.wheel, u.rect)) } else { (false, Wheel::Off, None) };
+        if hover && mode != Wheel::Off && rect.is_some_and(|r| inside(&r, info.pt)) {
+            let delta = (info.mouseData >> 16) as i16 as i32;
+            let hwnd = util::main_hwnd();
+            ui(|u| {
+                let now = Instant::now();
+                if now.duration_since(u.wheel_last) > Duration::from_millis(600) {
+                    u.wheel_accum = 0;
+                }
+                u.wheel_last = now;
+                u.wheel_accum += delta;
+                if mode == Wheel::Balance {
+                    // every wheel click is a 5 % step, like the slider in the window
+                    while u.wheel_accum >= 120 {
+                        u.wheel_accum -= 120;
                         unsafe {
-                            let _ = PostMessageW(Some(hwnd), crate::WM_WHEEL_TRY, WPARAM(0), LPARAM(0));
+                            let _ = PostMessageW(Some(hwnd), crate::WM_WHEEL_BAL, WPARAM(1), LPARAM(0));
                         }
                     }
-                });
-            }
+                    while u.wheel_accum <= -120 {
+                        u.wheel_accum += 120;
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), crate::WM_WHEEL_BAL, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                } else if u.wheel_accum.abs() >= 120 && now.duration_since(u.wheel_toggle) > Duration::from_millis(220) {
+                    u.wheel_accum = 0;
+                    u.wheel_toggle = now;
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), crate::WM_WHEEL_TRY, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
@@ -600,6 +645,6 @@ pub fn icon_rect() -> Option<RECT> {
     unsafe { Shell_NotifyIconGetRect(&id) }.ok()
 }
 
-pub fn over_tray(pt: POINT) -> bool {
-    icon_rect().is_some_and(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+fn inside(r: &RECT, pt: POINT) -> bool {
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
 }

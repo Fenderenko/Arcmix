@@ -1180,6 +1180,11 @@ impl V3 {
         }
     }
 
+    /// Parameter changes from the window still queued for the processor (UI thread).
+    pub(super) fn edits_pending(&self) -> bool {
+        !self.pend.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// State: "VST3" + length + component state + length + controller state.
     pub(super) fn save_state(&self) -> Option<Vec<u8>> {
         if self.dead() {

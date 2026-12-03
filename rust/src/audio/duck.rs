@@ -29,7 +29,6 @@ use windows::{
 use super::{
     DUCK_ACTIVE, DUCK_WATCHING, Engine, SELF_EXE, com,
     echo::{ECHO_CORR, ECHO_MIN_N, LvlHist, echo_of, mirror_evidence, residual_db},
-    outprio::is_virtual_name,
 };
 use crate::{config::Config, logf, server};
 
@@ -62,7 +61,10 @@ pub(super) struct DuckMeter {
     pub meter: IAudioMeterInformation,
     /// output device of the session
     pub dev: String,
-    /// for other apps: their level with their volume
+    /// for other apps: their volume and mute, read at the end of apply and kept by duck_set_volumes (not
+    /// read on every step)
+    pub vol: f32,
+    pub mute: bool,
     pub sav: Option<ISimpleAudioVolume>,
 }
 
@@ -114,6 +116,12 @@ pub(super) struct Ducker {
     // A chat session that repeats everything playing on the headset (Discord has one during a call):
     // compared with the device meter and the sound of other apps.
     eps: HashMap<String, IAudioMeterInformation>,
+    /// audio::dev_generation and the time `eps` were activated at (kept between applies)
+    eps_at: Option<(u64, Instant)>,
+    /// the devices listened to (listen_endpoints) and what they were found for: audio::dev_generation, the
+    /// default output, config::generation, the time
+    listen: HashSet<String>,
+    listen_key: Option<(u64, String, u64, Instant)>,
     ep_hist: HashMap<String, LvlHist>,
     post_hist: HashMap<String, LvlHist>,
     pub mirror: HashSet<String>,
@@ -148,6 +156,9 @@ impl Default for Ducker {
             sum_lin: HashMap::new(),
             by_pid: HashMap::new(),
             eps: HashMap::new(),
+            eps_at: None,
+            listen: HashSet::new(),
+            listen_key: None,
             ep_hist: HashMap::new(),
             post_hist: HashMap::new(),
             mirror: HashSet::new(),
@@ -213,10 +224,10 @@ fn peak_db(m: &IAudioMeterInformation) -> Option<f64> {
 }
 
 impl Ducker {
+    /// The sessions are collected anew in every apply; the device meters (`eps`) stay while the devices do.
     fn release(&mut self) {
         self.meters.clear();
         self.others.clear();
-        self.eps.clear();
         self.games.clear();
     }
 
@@ -281,6 +292,8 @@ impl Engine {
         d.media = on && cfg.duck_media;
         if !on {
             d.cur = 1.0; // switched off — apply returns the normal volume right away
+            d.eps.clear();
+            d.eps_at = None;
         }
         if d.floor.len() > 64 {
             d.floor.clear(); // sessions of closed apps
@@ -303,7 +316,7 @@ impl Engine {
         // to hear the conversation, for the rest — to recognise a copy of their sound in chat
         if meter {
             if let Ok(m) = s.ctl.cast::<IAudioMeterInformation>() {
-                let dm = DuckMeter { exe: exe.into(), key: key.into(), pid, meter: m, dev: s.dev_id.clone(), sav: None };
+                let dm = DuckMeter { exe: exe.into(), key: key.into(), pid, meter: m, dev: s.dev_id.clone(), vol: 1.0, mute: false, sav: None };
                 if cat == "chat" {
                     d.meters.push(dm);
                 } else {
@@ -321,6 +334,15 @@ impl Engine {
         let d = &mut self.dk;
         d.game_factor = game as f32 / 100.0;
         let active = d.level < 1.0 && !d.meters.is_empty() && !d.games.is_empty();
+        if active {
+            // other apps' volume and mute, after apply has set them
+            for o in d.others.iter_mut() {
+                if let Some(s) = &o.sav {
+                    o.vol = com::get_vol(s);
+                    o.mute = unsafe { s.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+                }
+            }
+        }
         DUCK_WATCHING.store(active, Ordering::Relaxed);
         if active && d.next.is_none() {
             d.next = Some(Instant::now() + DUCK_TICK);
@@ -385,10 +407,7 @@ impl Engine {
         let (mut od, mut oname) = (-120.0, None::<usize>);
         for (i, o) in d.others.iter().enumerate() {
             let Some(db) = peak_db(&o.meter) else { continue };
-            let sav = o.sav.as_ref();
-            let mute = sav.is_some_and(|s| unsafe { s.GetMute() }.map(|b| b.as_bool()).unwrap_or(false));
-            let vol = sav.map(com::get_vol).unwrap_or(1.0);
-            let pdb = if mute { -120.0 } else { db + 20.0 * (vol as f64).max(1e-6).log10() };
+            let pdb = if o.mute { -120.0 } else { db + 20.0 * (o.vol as f64).max(1e-6).log10() };
             for _ in 0..n {
                 hist_push(&mut d.hist, &o.key, pdb);
             }
@@ -468,7 +487,6 @@ impl Engine {
                 voice = true;
             }
         }
-        let who = who.map(|i| meters[i].exe.clone()).unwrap_or_default();
         let echo = echo.map(|(i, src)| format!("{} ← {}", crate::appinfo::display_name(&meters[i].exe), crate::appinfo::display_name(&src))); // for the window
         self.dk.meters = meters;
         let echo = echo.unwrap_or_default();
@@ -490,7 +508,11 @@ impl Engine {
             d.last_voice = Some(now);
         }
         let talking = d.last_voice.is_some_and(|t| now.duration_since(t) < DUCK_HOLD);
-        d.set_speaking(talking, &who, best, best_floor);
+        if talking != d.speaking {
+            // the app's name only when the state changes (it goes to the log)
+            let who = who.map(|i| d.meters[i].exe.clone()).unwrap_or_default();
+            d.set_speaking(talking, &who, best, best_floor);
+        }
         let target = if talking { d.level } else { 1.0 };
         let prev = d.cur;
         if target < d.cur {
@@ -532,6 +554,10 @@ impl Engine {
             let target = sv.base * f;
             if target != v {
                 com::set_vol(&g.sav, target);
+                // the volume other apps' level is weighed with (duck_step)
+                for o in self.dk.others.iter_mut().filter(|o| o.key == g.key) {
+                    o.vol = target.clamp(0.0, 1.0);
+                }
             }
             sv.last = target;
             sv.fac = f;
@@ -545,19 +571,25 @@ impl Engine {
     /// headphones on an interface, speakers), the headset (Game and Chat) even when it is not the
     /// default, the devices picked for single apps, and routing cables when routing is on. Sessions
     /// on other devices (other virtual ones, a monitor) do not count as talk.
+    /// Found anew only when the devices, the default output or the settings changed, or after 30 s.
     pub(super) fn listen_endpoints(&mut self, cfg: &Config) -> HashSet<String> {
+        let Some(en) = self.en.get().cloned() else { return HashSet::new() };
+        let def = com::default_id(&en, eRender);
+        let (dgen, cgen) = (super::dev_generation(), crate::config::generation());
+        if self.dk.listen_key.as_ref().is_some_and(|k| k.0 == dgen && k.1 == def && k.2 == cgen && k.3.elapsed() < Duration::from_secs(30)) {
+            return self.dk.listen.clone();
+        }
         let mut set = HashSet::new();
         let mut names = Vec::new();
-        let Some(en) = self.en.get().cloned() else { return set };
         for d in com::list_flow(&en, eRender) {
             let ln = d.name.to_lowercase();
-            if is_virtual_name(&d.name) || ln.contains("sonar") || !(ln.contains("arctis") || ln.contains("steelseries")) {
+            if d.is_virtual || ln.contains("sonar") || !(ln.contains("arctis") || ln.contains("steelseries")) {
                 continue;
             }
             set.insert(d.id.clone());
             names.push(d.name.clone());
         }
-        let id = com::default_id(&en, eRender);
+        let id = def.clone();
         if !id.is_empty() && set.insert(id) {
             names.push("default output".into());
         }
@@ -578,11 +610,21 @@ impl Engine {
             self.endpoints_log = sig.clone();
             logf!("duck: listening on {sig}");
         }
+        self.dk.listen = set.clone();
+        self.dk.listen_key = Some((dgen, def, cgen, Instant::now()));
         set
     }
 
-    /// (in apply) Level meters of the devices listened to.
+    /// (in apply) Level meters of the devices listened to: activated anew only when the devices or the set
+    /// changed, or after 30 s.
     pub(super) fn duck_endpoints(&mut self, listen: &HashSet<String>) {
+        let dgen = super::dev_generation();
+        let d = &self.dk;
+        if d.eps_at.is_some_and(|(g, t)| g == dgen && t.elapsed() < Duration::from_secs(30)) && d.eps.len() == listen.len() && listen.iter().all(|id| d.eps.contains_key(id)) {
+            return;
+        }
+        self.dk.eps.clear();
+        self.dk.eps_at = Some((dgen, Instant::now()));
         let Some(en) = self.en.get().cloned() else { return };
         for id in listen {
             if let Some(dev) = com::get_device(&en, id) {

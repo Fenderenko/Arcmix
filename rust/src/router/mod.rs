@@ -24,7 +24,7 @@ use serde::Serialize;
 use windows::Win32::Media::Audio::eRender;
 
 use crate::{
-    audio::{self, com, outprio::is_virtual_name},
+    audio::{self, com},
     config::{self, Config},
     devices::STD10,
     dsp::{EqChain, MicCtl, MicProc, SampleFmt, StreamFifo, map_channels, scratch},
@@ -209,17 +209,27 @@ impl Pipeline {
         lock(&self.handle).as_ref().is_none_or(|h| h.is_finished())
     }
 
-    /// Waits for the threads to end (up to max; None — without a limit).
-    fn join(&self, max: Option<Duration>) {
+    /// Waits for the threads to end, up to max; false — they still run.
+    fn join(&self, max: Duration) -> bool {
         let t = Instant::now();
         while !self.finished() {
-            if max.is_some_and(|m| t.elapsed() >= m) {
-                return;
+            if t.elapsed() >= max {
+                return false;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         if let Some(h) = lock(&self.handle).take() {
             let _ = h.join();
+        }
+        true
+    }
+
+    /// (router thread, under MGR) Waits for the threads up to JOIN_MAX; a thread stuck in a device,
+    /// plugin or NVIDIA call is abandoned (detached), not waited for with every server call blocked.
+    fn join_or_abandon(&self) {
+        if !self.join(JOIN_MAX) {
+            logf!("{}: threads did not stop in {} s, abandoned", self.kind, JOIN_MAX.as_secs());
+            drop(lock(&self.handle).take());
         }
     }
 }
@@ -240,6 +250,8 @@ const WARMUP: Duration = Duration::from_secs(3);
 /// than RESTART_AFTER after their start.
 const GLITCH_WINDOW: Duration = Duration::from_secs(10);
 const RESTART_AFTER: Duration = Duration::from_secs(60);
+/// How long the router waits for the threads of a stopped pipeline.
+const JOIN_MAX: Duration = Duration::from_secs(3);
 
 fn eq_active(w: &[f64]) -> bool {
     w.iter().any(|&g| g != 0.0)
@@ -321,9 +333,15 @@ fn render_loop(p: &Pipeline, out: &wasapi::Client) {
     let kind = p.kind;
     let of = out.fmt;
     // Minimal latency: the output buffer holds one Windows engine period and a small margin (not
-    // the whole buffer). If the thread falls behind, the margin grows by itself.
-    let mut margin = of.rate * 3 / 1000;
+    // the whole buffer). If the thread falls behind, the margin grows by itself; MARGIN_CALM without
+    // trouble take a step back, but only while the lowest fill of that spell keeps 2 ms after the cut,
+    // 1 ms above the trigger (as StreamFifo: otherwise it would run nearly dry again every spell).
+    const MARGIN_CALM: Duration = Duration::from_secs(20);
+    let margin0 = of.rate * 3 / 1000;
+    let step = of.rate * 2 / 1000;
+    let mut margin = margin0;
     let mut target_pad = out.buf_frames.min(out.period + margin);
+    let (mut calm, mut low_pad) = (Instant::now(), u32::MAX);
     if !pipe_log_quiet(kind) {
         logf!("{kind}: output {} ch, {} Hz, {} bit, buffer {} frames, period {}, keep {target_pad}", of.channels, of.rate, of.bits, out.buf_frames, out.period);
     }
@@ -380,9 +398,20 @@ fn render_loop(p: &Pipeline, out: &wasapi::Client) {
         // the first seconds do not count: threads are still "warming up", the margin would grow for nothing
         if pad < of.rate / 1000 && target_pad < out.buf_frames && started.elapsed() > WARMUP {
             // the sound nearly ran out — 2 ms more margin
-            margin += of.rate * 2 / 1000;
+            margin += step;
             target_pad = out.buf_frames.min(out.period + margin);
+            (calm, low_pad) = (Instant::now(), u32::MAX);
             logf!("{kind}: output nearly ran dry, keeping {target_pad} frames now");
+        } else if margin > margin0 {
+            low_pad = low_pad.min(pad);
+            if calm.elapsed() >= MARGIN_CALM {
+                if low_pad >= step + of.rate * 2 / 1000 {
+                    margin -= step;
+                    target_pad = out.buf_frames.min(out.period + margin);
+                    logf!("{kind}: output calm, keeping {target_pad} frames now");
+                }
+                (calm, low_pad) = (Instant::now(), u32::MAX);
+            }
         }
         if pad >= target_pad {
             continue;
@@ -501,7 +530,7 @@ fn run_input(p: &Pipeline, inp: &Arc<PipeIn>, of: SampleFmt) {
             return;
         }
     };
-    if p.kind == "mic" && is_virtual_name(&com::friendly_name(&c.dev)) {
+    if p.kind == "mic" && com::is_virtual_dev(&c.dev, &id, &com::friendly_name(&c.dev)) {
         // the cable we write into ourselves — an echo
         p.fail("mic input is a virtual cable");
         return;
@@ -576,6 +605,8 @@ struct Mgr {
     retry_at: HashMap<&'static str, Instant>,
     /// failed starts in a row: the pause between attempts grows up to a minute
     tries: HashMap<&'static str, u32>,
+    /// audio::dev_generation when the pause began: a device change ends it
+    retry_gen: HashMap<&'static str, u64>,
 }
 
 static MGR: LazyLock<Mutex<Mgr>> = LazyLock::new(Default::default);
@@ -686,6 +717,27 @@ static EQ_FILES: Mutex<Option<((u64, u64), Instant)>> = Mutex::new(None);
 /// its devices picked): the next sync writes their files again.
 pub fn eq_files_stale() {
     *lock(&EQ_FILES) = None;
+    *lock(&EQ_ELSEWHERE) = None;
+}
+
+/// eq_elsewhere by (config::generation, audio::dev_generation, device id), looked up again once a minute
+/// like EQ_FILES: the registry reads and the device list are not repeated every 2 s.
+type EqElsewhereKey = (u64, u64, String);
+static EQ_ELSEWHERE: Mutex<Option<(EqElsewhereKey, Instant, bool)>> = Mutex::new(None);
+
+/// Equalizer APO or the module applies the "all" curve on the device the routing plays to.
+fn eq_elsewhere(c: &Config, dest: &str, o: &audio::OutInfo) -> bool {
+    let key = (config::generation(), audio::dev_generation(), dest.to_string());
+    if let Some((k, t, v)) = lock(&EQ_ELSEWHERE).as_ref()
+        && *k == key
+        && t.elapsed() < Duration::from_secs(60)
+    {
+        return *v;
+    }
+    let name = if dest == o.id { o.name.clone() } else { audio::list_devices().0.into_iter().find(|d| d.id == dest).map(|d| d.name).unwrap_or_default() };
+    let v = crate::apo::applies_on(c, dest, &name) || crate::apomod::applies_on(c, dest, &name);
+    *lock(&EQ_ELSEWHERE) = Some((key, Instant::now(), v));
+    v
 }
 
 /// Brings the running pipelines in line with the settings.
@@ -746,19 +798,19 @@ pub fn sync(c: &Config) {
         // the equalizer of everything that plays through the cables — unless Equalizer APO applies it
         // on the device they play to (it would be heard twice)
         let o = crate::audio::out_state();
-        let (dest, name) = if rc.out.is_empty() || rc.out == o.id {
-            (o.id.clone(), o.name.clone())
-        } else {
-            (rc.out.clone(), crate::audio::list_devices().0.into_iter().find(|d| d.id == rc.out).map(|d| d.name).unwrap_or_default())
-        };
-        let w = if crate::apo::applies_on(c, &dest, &name) || crate::apomod::applies_on(c, &dest, &name) { None } else { soft_bands(c, "all") };
+        let dest = if rc.out.is_empty() { &o.id } else { &rc.out };
+        let w = if eq_elsewhere(c, dest, &o) { None } else { soft_bands(c, "all") };
         let mut cur = lock(&p.eq_want);
         if !same_bands(&cur, &w) {
             *cur = w;
             p.eq_gen.fetch_add(1, Ordering::Release);
         }
     }
-    ROUTE_LIVE.store(r.route.as_ref().is_some_and(|p| p.running.load(Ordering::Relaxed)), Ordering::Relaxed);
+    // the render thread sets it (and clears it on its way out, then reapply): only cleared here when no
+    // routing is left, so this never races its guard
+    if r.route.is_none() {
+        ROUTE_LIVE.store(false, Ordering::Relaxed);
+    }
 
     // ----- microphone -----
     let mc = &c.mic_fx;
@@ -768,8 +820,11 @@ pub fn sync(c: &Config) {
     // while it runs, the cable is Windows' default microphone (unless the app keeps off Windows' sound)
     crate::audio::sync_fx_mic(want_mic && c.win_ctl, &mc.out);
     let denoise = mc.denoise && c.on("denoise");
-    let quality = want_mic && denoise && mc.denoise_kind == "nv" && crate::nvafx::available();
+    // NVIDIA effects streams let go of are freed here, off the audio thread
+    crate::nvafx::collect();
     crate::nvafx::set(&mc.nv_mode, mc.nv_strength);
+    // RNNoise when the wanted mode's model is missing or its loading failed: the capture thread does not ask for it
+    let quality = want_mic && denoise && mc.denoise_kind == "nv" && crate::nvafx::usable();
     let comp = if mc.comp { (mc.comp_db, mc.comp_ratio, mc.comp_gain) } else { (0.0, 1.0, 0.0) };
     let order = crate::dsp::order_code(&mc.order);
     // asleep (micFx.sleep): no app records from the cable, and neither the Microphone tab's levels nor
@@ -836,13 +891,14 @@ impl Mgr {
             && (!want || p.sig != sig)
         {
             p.halt();
-            p.join(None);
+            p.join_or_abandon();
             logf!("{kind}: stopped");
             cur = None;
         }
         if !want {
             self.retry_at.remove(kind);
             self.tries.remove(kind);
+            self.retry_gen.remove(kind);
             return None;
         }
         if let Some(p) = &cur
@@ -856,25 +912,31 @@ impl Mgr {
             && p.restart.load(Ordering::Relaxed)
         {
             // halted on purpose (the glitches kept coming): it starts again at once
-            p.join(None);
+            p.join_or_abandon();
             cur = None;
         }
         if let Some(p) = &cur
             && p.finished()
         {
-            // stopped on an error — a restart after a pause
+            // stopped on an error — a restart after a pause, at once when the devices change meanwhile
+            // (the missing one may be back)
+            let dgen = audio::dev_generation();
             match self.retry_at.get(kind).copied() {
                 None => {
                     let t = self.tries.entry(kind).or_default();
                     *t += 1;
                     let pause = Duration::from_secs(5 * (*t).min(12) as u64);
                     self.retry_at.insert(kind, Instant::now() + pause);
+                    self.retry_gen.insert(kind, dgen);
                     return cur;
                 }
-                Some(t) if Instant::now() < t => return cur,
+                Some(t) if Instant::now() < t && self.retry_gen.get(kind) == Some(&dgen) => return cur,
                 Some(_) => {
+                    if self.retry_gen.remove(kind) != Some(dgen) {
+                        self.tries.remove(kind);
+                    }
                     self.retry_at.remove(kind);
-                    p.join(None);
+                    p.join_or_abandon();
                     cur = None;
                 }
             }
@@ -936,7 +998,7 @@ pub fn shutdown() {
     let mut g = lock(&MGR);
     for p in [g.route.take(), g.mic.take(), g.mon.take()].into_iter().flatten() {
         p.halt();
-        p.join(Some(Duration::from_millis(1500)));
+        p.join(Duration::from_millis(1500));
     }
     ROUTE_LIVE.store(false, Ordering::Relaxed);
 }

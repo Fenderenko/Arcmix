@@ -4,15 +4,20 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use windows::{
+    Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+    core::HSTRING,
+};
 
 use crate::{logf, util};
 
@@ -22,10 +27,6 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -515,27 +516,42 @@ pub fn replace(c: Config) {
     GEN.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Changes the settings and writes them right away.
-pub fn set(f: impl FnOnce(&mut Config)) {
-    let c = {
+/// Applies f under the lock; true when the settings differ afterwards (the generation grows then).
+fn change(f: impl FnOnce(&mut Config)) -> bool {
+    let changed = {
         let mut g = lock();
         let c = g.get_or_insert_with(Config::default);
+        let before = c.clone();
         f(c);
-        c.clone()
+        *c != before
     };
-    GEN.fetch_add(1, Ordering::AcqRel);
-    save(&c);
+    if changed {
+        GEN.fetch_add(1, Ordering::AcqRel);
+    }
+    changed
+}
+
+/// Changes the settings and writes them right away (nothing is written when they stay the same).
+pub fn set(f: impl FnOnce(&mut Config)) {
+    set_changed(f);
+}
+
+/// As set; true when the settings changed.
+pub fn set_changed(f: impl FnOnce(&mut Config)) -> bool {
+    if !change(f) {
+        return false;
+    }
+    save();
+    true
 }
 
 static SAVE_LATER: Mutex<bool> = Mutex::new(false);
 
 /// Changes the settings now, writes them a bit later: a dragged slider gives one write.
 pub fn set_later(f: impl FnOnce(&mut Config)) {
-    {
-        let mut g = lock();
-        f(g.get_or_insert_with(Config::default));
+    if !change(f) {
+        return;
     }
-    GEN.fetch_add(1, Ordering::AcqRel);
     let mut pending = SAVE_LATER.lock().unwrap();
     if !*pending {
         *pending = true;
@@ -550,16 +566,45 @@ pub fn set_later(f: impl FnOnce(&mut Config)) {
 pub fn flush() {
     let pending = std::mem::replace(&mut *SAVE_LATER.lock().unwrap(), false);
     if pending {
-        save(&get());
+        save();
     }
+}
+
+/// config.json could not be read at start (not a missing file): this session runs on defaults and
+/// never writes over it.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Settings imported or reset by the user: written from now on, even over a file unreadable at start.
+pub fn allow_write() {
+    READ_ONLY.store(false, Ordering::Relaxed);
 }
 
 pub fn load() -> Config {
     let path = util::config_path();
-    let Ok(b) = fs::read(&path) else {
-        let c = Config::default();
-        save(&c);
-        return c;
+    // a sharing violation (antivirus, backup at boot) or a cloud placeholder may pass in a moment
+    let mut res = fs::read(&path);
+    for _ in 0..5 {
+        match &res {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(200));
+                res = fs::read(&path);
+            }
+            _ => break,
+        }
+    }
+    let b = match res {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let c = Config::default();
+            let _g = SAVE_MU.lock().unwrap_or_else(|p| p.into_inner());
+            write(&c);
+            return c;
+        }
+        Err(e) => {
+            READ_ONLY.store(true, Ordering::Relaxed);
+            logf!("config.json not readable ({e}): defaults for this session, the file is not written");
+            return Config::default();
+        }
     };
     let parsed: Result<Value, _> = serde_json::from_slice(&b);
     let c = parsed.and_then(|v| {
@@ -694,9 +739,10 @@ pub fn move_custom_eq(name: &str) {
 static SAVE_MU: Mutex<()> = Mutex::new(());
 
 /// Atomic write: a temporary file first, then the swap — a crash mid-write does not spoil config.json.
-pub fn save(c: &Config) {
-    let _g = SAVE_MU.lock().unwrap();
-    write(c);
+/// Writes the latest settings under SAVE_MU (lock order SAVE_MU → CFG): an older copy never lands last.
+pub fn save() {
+    let _g = SAVE_MU.lock().unwrap_or_else(|p| p.into_inner());
+    write(&get());
 }
 
 /// The settings next to Arcmix.exe (on) or in %APPDATA% (off), moved there with the other data files; no
@@ -711,6 +757,12 @@ pub fn set_portable(on: bool) -> Result<(), String> {
 }
 
 fn write(c: &Config) {
+    if READ_ONLY.load(Ordering::Relaxed) {
+        if !READ_ONLY_LOGGED.swap(true, Ordering::Relaxed) {
+            logf!("config.json not written: it could not be read at start");
+        }
+        return;
+    }
     let b = match serde_json::to_vec_pretty(c) {
         Ok(b) => b,
         Err(e) => {
@@ -720,14 +772,22 @@ fn write(c: &Config) {
     };
     let path = util::config_path();
     let tmp = path.with_extension("json.tmp");
-    if let Err(e) = fs::write(&tmp, &b) {
+    // flushed to disk before the swap: a power loss leaves the old file or the new one, never an empty one
+    let r = fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(&b)?;
+        f.sync_all()
+    });
+    if let Err(e) = r {
         logf!("failed to save config.json: {e}");
         return;
     }
-    if let Err(e) = fs::rename(&tmp, &path) {
+    let (from, to) = (HSTRING::from(tmp.as_os_str()), HSTRING::from(path.as_os_str()));
+    if let Err(e) = unsafe { MoveFileExW(&from, &to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } {
         logf!("failed to save config.json: {e}");
     }
 }
+
+static READ_ONLY_LOGGED: AtomicBool = AtomicBool::new(false);
 
 // ---------- themes ----------
 
@@ -777,11 +837,6 @@ pub fn colors_of(theme: &str, c: &Config) -> ([u8; 3], [u8; 3]) {
     }
     let p = PALETTES.iter().find(|p| p.0 == theme).unwrap_or(&PALETTES[0]);
     (p.1, p.2)
-}
-
-#[allow(dead_code)]
-pub fn skip_false(b: &bool) -> bool {
-    is_false(b)
 }
 
 #[cfg(test)]

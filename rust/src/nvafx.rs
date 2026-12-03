@@ -13,6 +13,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -63,6 +64,33 @@ pub fn sdk_dir() -> Option<PathBuf> {
 /// The SDK with the 48 kHz denoiser model is installed.
 pub fn available() -> bool {
     sdk_dir().is_some()
+}
+
+/// The modes whose models are installed (bits of indexes in MODES; 0 — no SDK), looked up again
+/// after INSTALLED_TTL.
+static INSTALLED: Mutex<Option<(Instant, u8)>> = Mutex::new(None);
+const INSTALLED_TTL: Duration = Duration::from_secs(30);
+
+fn installed_now() -> u8 {
+    sdk_dir().map_or(0, |d| MODES.iter().enumerate().filter(|(_, m)| d.join(m.2).is_file()).fold(0, |a, (i, _)| a | 1 << i))
+}
+
+fn installed() -> u8 {
+    let mut g = INSTALLED.lock().unwrap_or_else(|p| p.into_inner());
+    match *g {
+        Some((t, bits)) if t.elapsed() < INSTALLED_TTL => bits,
+        _ => {
+            let bits = installed_now();
+            *g = Some((Instant::now(), bits));
+            bits
+        }
+    }
+}
+
+/// (router thread) The wanted mode can run: its model is installed and its loading has not failed.
+/// The file lookups are cached (INSTALLED_TTL).
+pub fn usable() -> bool {
+    LOAD.load(Ordering::Relaxed) != 3 && installed() & 1 << MODE.load(Ordering::Relaxed) != 0
 }
 
 // ---------- the library ----------
@@ -153,6 +181,13 @@ impl Drop for Model {
 }
 
 impl Model {
+    /// The stream let it go: a spare one of its mode may load again.
+    fn untake(&mut self) {
+        if std::mem::take(&mut self.taken) {
+            let _ = IN_USE.compare_exchange(self.mode + 1, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
     /// Creates and loads the effect of a mode (blocks for seconds: TensorRT builds its engine).
     fn load(mode: u8) -> Result<Model, String> {
         let api = api().ok_or("NVIDIA Audio Effects SDK not found")?;
@@ -222,13 +257,16 @@ pub struct NvStatus {
 }
 
 pub fn status() -> NvStatus {
+    // sdk_dir() requires the denoiser model: bit 0 is available()
+    let bits = installed_now();
+    *INSTALLED.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), bits));
     let state = match LOAD.load(Ordering::Relaxed) {
-        _ if !available() => "missing",
+        _ if bits & 1 == 0 => "missing",
         1 => "loading",
         3 => "failed",
         _ => "ready",
     };
-    let modes = sdk_dir().map(|d| MODES.iter().filter(|m| d.join(m.2).is_file()).map(|m| m.0).collect()).unwrap_or_default();
+    let modes = MODES.iter().enumerate().filter(|(i, _)| bits & 1 << i != 0).map(|(_, m)| m.0).collect();
     NvStatus { state, modes }
 }
 
@@ -245,17 +283,14 @@ pub fn preload() {
     std::thread::Builder::new()
         .name("nvafx load".into())
         .spawn(move || {
-            // an effect of another mode nobody took is freed here, off the audio thread
-            if let Ok(mut s) = SLOT.lock() {
-                s.take();
-            }
+            // an effect of another mode nobody took is freed here, off the audio thread and outside the lock
+            drop(SLOT.lock().ok().and_then(|mut s| s.take()));
             let t = std::time::Instant::now();
             match Model::load(mode) {
                 Ok(m) => {
                     logf!("nvafx: {} loaded in {:.1} s", MODES[mode as usize].1, t.elapsed().as_secs_f64());
-                    if let Ok(mut s) = SLOT.lock() {
-                        *s = Some(m);
-                    }
+                    let old = SLOT.lock().ok().and_then(|mut s| s.replace(m));
+                    drop(old);
                     LOAD.store(2, Ordering::Relaxed);
                 }
                 Err(e) => {
@@ -271,24 +306,52 @@ pub fn preload() {
 
 /// Frees a loaded effect nobody took (the GPU memory), e.g. once the denoiser is switched off.
 pub fn release() {
-    if let Ok(mut s) = SLOT.try_lock() {
-        s.take();
+    let old = SLOT.try_lock().ok().and_then(|mut s| s.take());
+    drop(old);
+}
+
+/// (capture thread) The loaded effect, if one waits; the caller uses RNNoise meanwhile (the router
+/// thread loads it: preload). Never blocks, no file lookups.
+pub fn take() -> Option<Model> {
+    if LOADING.load(Ordering::Acquire) {
+        return None;
+    }
+    let mode = MODE.load(Ordering::Relaxed);
+    let mut m = SLOT.try_lock().ok().and_then(|mut s| if s.as_ref().is_some_and(|m| m.mode == mode) { s.take() } else { None });
+    if let Some(e) = &mut m {
+        e.taken = true;
+        IN_USE.store(mode + 1, Ordering::Release);
+    }
+    m
+}
+
+/// Effects streams let go of, freed by the router thread (collect): NvAFX_DestroyEffect takes tens of
+/// ms, too long for the capture thread. The capacity is reserved off the audio thread.
+static TRASH: Mutex<Vec<Box<NvDenoiser>>> = Mutex::new(Vec::new());
+const TRASH_CAP: usize = 4;
+
+/// (capture thread) Hands an effect over to be freed; never blocks or allocates. Gives it back when
+/// the hand-over is busy or full (the caller tries again on a later packet).
+pub fn discard(mut d: Box<NvDenoiser>) -> Option<Box<NvDenoiser>> {
+    d.m.untake();
+    match TRASH.try_lock() {
+        Ok(mut t) if t.len() < t.capacity() => {
+            t.push(d);
+            None
+        }
+        _ => Some(d),
     }
 }
 
-/// (capture thread) The loaded effect, if one waits; otherwise its loading starts and the caller
-/// uses RNNoise meanwhile. Never blocks.
-pub fn take() -> Option<Model> {
-    let mode = MODE.load(Ordering::Relaxed);
-    let mut m = SLOT.try_lock().ok().and_then(|mut s| if s.as_ref().is_some_and(|m| m.mode == mode) { s.take() } else { None });
-    match &mut m {
-        Some(e) => {
-            e.taken = true;
-            IN_USE.store(mode + 1, Ordering::Release);
-        }
-        None => preload(),
-    }
-    m
+/// (router thread) Frees the effects streams let go of, outside the lock.
+pub fn collect() {
+    let old: Vec<Box<NvDenoiser>> = {
+        let mut t = TRASH.lock().unwrap_or_else(|p| p.into_inner());
+        let old = t.drain(..).collect();
+        t.reserve(TRASH_CAP);
+        old
+    };
+    drop(old);
 }
 
 // ---------- the denoiser on a stream ----------

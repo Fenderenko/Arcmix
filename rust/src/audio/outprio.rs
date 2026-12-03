@@ -10,6 +10,8 @@ pub struct OutEp {
     pub name: String,
     /// DEVICE_STATE_*: 1 — active, 2 — disabled, 8 — not present (empty jack)
     pub state: u32,
+    /// a virtual cable (by the name and the device bus: is_virtual_on)
+    pub virt: bool,
 }
 
 pub const DEV_ACTIVE: u32 = 0x1;
@@ -51,12 +53,12 @@ pub fn merge_out_order(saved: &[OutDev], eps: &[OutEp], prefer: &[String]) -> (V
             }
         }
         for id in prefer.iter().filter(|id| !id.is_empty()) {
-            for e in eps.iter().filter(|e| e.id == *id && !is_virtual_name(&e.name)) {
+            for e in eps.iter().filter(|e| e.id == *id && !e.virt) {
                 add(&mut out, e);
             }
         }
         for st in [DEV_ACTIVE, DEV_UNPLUGGED, DEV_DISABLED] {
-            for e in eps.iter().filter(|e| e.state == st && !is_virtual_name(&e.name)) {
+            for e in eps.iter().filter(|e| e.state == st && !e.virt) {
                 add(&mut out, e);
             }
         }
@@ -78,10 +80,22 @@ pub fn merge_out_order(saved: &[OutDev], eps: &[OutEp], prefer: &[String]) -> (V
     (out, changed)
 }
 
-/// Virtual audio cables (VB-CABLE, Hi-Fi Cable, VAC, Voicemeeter and the like).
+/// Virtual audio cables by the name alone (VB-CABLE, Hi-Fi Cable, VAC, Voicemeeter and the like); the bus
+/// of the device is not known here.
 pub fn is_virtual_name(n: &str) -> bool {
+    is_virtual_on(n, "")
+}
+
+/// Cable makers: virtual on any bus.
+const CABLE_VENDORS: [&str; 3] = ["vb-audio", "voicemeeter", "virtual audio cable"];
+/// Generic words of cable names: not trusted on a hardware bus ("Speakers (HyperX Virtual Surround Sound)" on USB).
+const CABLE_WORDS: [&str; 6] = ["cable", "virtual", "vaio", "line 1", "line 2", "line 3"];
+
+/// A virtual cable by its name and the bus of its device (com::device_bus: "bt", "usb", "jack", "virtual",
+/// "" — unknown).
+pub fn is_virtual_on(n: &str, bus: &str) -> bool {
     let l = n.to_lowercase();
-    ["cable", "vb-audio", "virtual", "voicemeeter", "vaio", "line 1", "line 2", "line 3"].iter().any(|k| l.contains(k))
+    CABLE_VENDORS.iter().any(|k| l.contains(k)) || (!matches!(bus, "bt" | "usb" | "jack") && CABLE_WORDS.iter().any(|k| l.contains(k)))
 }
 
 /// A device of the headset the app works with.
@@ -179,7 +193,18 @@ mod tests {
     }
 
     fn ep(id: &str, name: &str, state: u32) -> OutEp {
-        OutEp { id: id.into(), name: name.into(), state }
+        OutEp { id: id.into(), name: name.into(), state, virt: is_virtual_name(name) }
+    }
+
+    /// A generic cable word on a hardware bus is a real device; cable makers stay virtual anywhere.
+    #[test]
+    fn virtual_by_bus() {
+        assert!(is_virtual_on("CABLE Input (VB-Audio Virtual Cable)", "virtual"));
+        assert!(is_virtual_on("CABLE Input (VB-Audio Virtual Cable)", "usb"));
+        assert!(is_virtual_on("Line 1 (Virtual Audio Cable)", ""));
+        assert!(is_virtual_on("Speakers (HyperX Virtual Surround Sound)", ""), "unknown bus: the name decides");
+        assert!(!is_virtual_on("Speakers (HyperX Virtual Surround Sound)", "usb"));
+        assert!(!is_virtual_on("Speakers (Realtek High Definition Audio)", "jack"));
     }
 
     fn od(id: &str, name: &str) -> OutDev {

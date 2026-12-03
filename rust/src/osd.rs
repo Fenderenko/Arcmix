@@ -6,9 +6,8 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
     time::Instant,
 };
 
@@ -22,12 +21,12 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, GetForegroundWindow, HWND_TOPMOST, PostMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-            SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, GetForegroundWindow, HWND_TOPMOST, KillTimer, PostMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
-    core::{HSTRING, w},
+    core::w,
 };
 
 use crate::{
@@ -44,24 +43,31 @@ const HOLD_MS: u128 = 1100;
 /// the battery stays longer: it is not an answer to a key just pressed and is easy to miss in a game
 const HOLD_BATT_MS: u128 = 4000;
 const FADE_MS: f64 = 220.0;
+/// Text masks kept (the least recently used goes first).
+const TXT_CACHE: usize = 8;
+/// The hint window's timer: the hold is over, the fade starts.
+const TIMER_FADE: usize = 1;
 
 // ---------- frames in step with the monitor ----------
-// While the hint is on screen a thread waits for each composition of the desktop (DwmFlush — the
-// monitor's own rate: 60, 144, 240 Hz…) and asks the UI thread for the next frame. The rest of the
-// time nothing runs.
+// While the hint moves (the balance bar, the fade) a thread waits for each composition of the desktop
+// (DwmFlush — the monitor's own rate: 60, 144, 240 Hz…) and asks the UI thread for the next frame. While it
+// holds still, only a timer for the fade; the rest of the time nothing runs.
 
 static PACING: AtomicBool = AtomicBool::new(false);
 /// a frame is asked for and not drawn yet: no queue of frames when the UI thread is busy
 static PENDING: AtomicBool = AtomicBool::new(false);
 static OSD_HWND: AtomicIsize = AtomicIsize::new(0);
+/// the pacer thread that is current: one stopped and started again quickly ends instead of running beside the new one
+static PACE_GEN: AtomicU32 = AtomicU32::new(0);
 
 fn pace_start(hwnd: HWND) {
     OSD_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     if PACING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let started = std::thread::Builder::new().name("osd frames".into()).spawn(|| {
-        while PACING.load(Ordering::Acquire) {
+    let id = PACE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let started = std::thread::Builder::new().name("osd frames".into()).spawn(move || {
+        while PACING.load(Ordering::Acquire) && PACE_GEN.load(Ordering::Acquire) == id {
             // the next composition; without the compositor, about 60 Hz
             if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
                 std::thread::sleep(std::time::Duration::from_millis(16));
@@ -142,10 +148,12 @@ struct Osd {
     level: i32,
     /// the Nova colour steps of the battery (icon::battery_color)
     nova: bool,
-    bg: Vec<f64>,
-    pix: Vec<f64>,
+    /// the frame background and the frame, premultiplied BGRA (freed while hidden)
+    bg: Vec<f32>,
+    pix: Vec<f32>,
     bg_key: String,
-    txt: HashMap<String, Vec<u8>>,
+    /// text coverage masks (one byte per pixel) by line, the most recently used last
+    txt: Vec<(String, Vec<u8>)>,
     class_ok: bool,
 }
 
@@ -153,7 +161,7 @@ thread_local! {
     static OSD: RefCell<Osd> = RefCell::new(Osd {
         hwnd: HWND::default(), shown_at: Instant::now(), last: None, visible: false, mode: Mode::Balance,
         text: String::new(), icon: None, cur: 0.0, tgt: 0.0, level: 0, nova: false, bg: Vec::new(), pix: Vec::new(), bg_key: String::new(),
-        txt: HashMap::new(), class_ok: false,
+        txt: Vec::new(), class_ok: false,
     });
 }
 
@@ -161,6 +169,13 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
     if m == WM_OSD_FRAME {
         PENDING.store(false, Ordering::Release);
         crate::util::safely("osd", tick);
+        return LRESULT(0);
+    }
+    if m == WM_TIMER && wp.0 == TIMER_FADE {
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_FADE);
+        }
+        pace_start(h);
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(h, m, wp, lp) }
@@ -268,13 +283,14 @@ fn render() -> (usize, usize) {
         }
     }
     let lines = OSD.with(|o| {
-        let mut o = o.borrow_mut();
+        let mut g = o.borrow_mut();
+        let o = &mut *g;
         // background with a frame — cached (drawn every frame of the animation)
         let key = format!("{w} {h} {light}");
         if o.bg_key != key {
             o.bg_key = key;
             o.txt.clear();
-            let mut b = vec![0.0; w * h * 4];
+            let mut b = vec![0f32; w * h * 4];
             let rad = 12.0 * sc;
             for y in 0..h {
                 for x in 0..w {
@@ -286,17 +302,16 @@ fn render() -> (usize, usize) {
                     let al = a * 0.94;
                     let col = if d > -1.2 * sc { [bg[0] * 0.4 + track[0] * 0.6, bg[1] * 0.4 + track[1] * 0.6, bg[2] * 0.4 + track[2] * 0.6] } else { bg };
                     let i = (y * w + x) * 4;
-                    b[i] = col[2] * al;
-                    b[i + 1] = col[1] * al;
-                    b[i + 2] = col[0] * al;
-                    b[i + 3] = al;
+                    b[i] = (col[2] * al) as f32;
+                    b[i + 1] = (col[1] * al) as f32;
+                    b[i + 2] = (col[0] * al) as f32;
+                    b[i + 3] = al as f32;
                 }
             }
             o.bg = b;
         }
-        let bgc = o.bg.clone();
         o.pix.clear();
-        o.pix.extend_from_slice(&bgc);
+        o.pix.extend_from_slice(&o.bg);
         if o.mode == Mode::Balance {
             let p = clampf(o.cur, -100.0, 100.0);
             let game = (100.0 - p.max(0.0)).round() as i32;
@@ -357,29 +372,55 @@ fn render() -> (usize, usize) {
         }
     });
     for ln in lines {
-        let m = text_mask(w, h, sc, mode, &ln);
-        OSD.with(|o| {
-            let pix = &mut o.borrow_mut().pix;
-            for i in 0..w * h {
-                let a = m[i * 4 + 1] as f64 / 255.0;
-                if a > 0.0 {
-                    put(pix, w, h, (i % w) as i64, (i / w) as i64, ln.col, a);
-                }
-            }
-        });
+        blend_line(w, h, sc, mode, &ln);
     }
     (w, h)
 }
 
-fn put(pix: &mut [f64], w: usize, h: usize, x: i64, y: i64, col: [f64; 3], a: f64) {
+/// Blends a line in its colour into the frame. The coverage masks are cached (during the animation the lines
+/// are mostly the same): the last TXT_CACHE used.
+fn blend_line(w: usize, h: usize, sc: f64, mode: Mode, ln: &Line) {
+    let key = format!("{} {} {} {} {} {}", mode as u8, ln.align, ln.icon, ln.inset, ln.clear, ln.s);
+    let hit = OSD.with(|o| {
+        let mut o = o.borrow_mut();
+        let i = o.txt.iter().position(|(k, _)| *k == key);
+        if let Some(i) = i {
+            let e = o.txt.remove(i);
+            o.txt.push(e);
+        }
+        i.is_some()
+    });
+    if !hit {
+        let m = text_mask(w, h, sc, mode, ln);
+        OSD.with(|o| {
+            let mut o = o.borrow_mut();
+            if o.txt.len() >= TXT_CACHE {
+                o.txt.remove(0);
+            }
+            o.txt.push((key, m));
+        });
+    }
+    OSD.with(|o| {
+        let mut g = o.borrow_mut();
+        let o = &mut *g;
+        let Some((_, m)) = o.txt.last() else { return };
+        for (i, c) in m.iter().enumerate().take(w * h) {
+            if *c > 0 {
+                put(&mut o.pix, w, h, (i % w) as i64, (i / w) as i64, ln.col, *c as f64 / 255.0);
+            }
+        }
+    });
+}
+
+fn put(pix: &mut [f32], w: usize, h: usize, x: i64, y: i64, col: [f64; 3], a: f64) {
     if a <= 0.0 || x < 0 || y < 0 || x as usize >= w || y as usize >= h {
         return;
     }
     let i = (y as usize * w + x as usize) * 4;
-    let inv = 1.0 - a;
-    pix[i] = col[2] * a + pix[i] * inv;
-    pix[i + 1] = col[1] * a + pix[i + 1] * inv;
-    pix[i + 2] = col[0] * a + pix[i + 2] * inv;
+    let (a, inv) = (a as f32, 1.0 - a as f32);
+    pix[i] = col[2] as f32 * a + pix[i] * inv;
+    pix[i + 1] = col[1] as f32 * a + pix[i + 1] * inv;
+    pix[i + 2] = col[0] as f32 * a + pix[i + 2] * inv;
     pix[i + 3] = a + pix[i + 3] * inv;
 }
 
@@ -413,13 +454,9 @@ fn text_face() -> windows::core::PCWSTR {
     if ok { w!("Onest") } else { w!("Segoe UI") }
 }
 
-/// Text coverage mask of a line (cached: during the animation the lines are mostly the same).
+/// Text coverage mask of a line, one byte per pixel.
 fn text_mask(w: usize, h: usize, sc: f64, mode: Mode, ln: &Line) -> Vec<u8> {
-    let key = format!("{} {} {} {} {} {}", mode as u8, ln.align, ln.icon, ln.inset, ln.clear, ln.s);
-    if let Some(m) = OSD.with(|o| o.borrow().txt.get(&key).cloned()) {
-        return m;
-    }
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = vec![0u8; w * h];
     unsafe {
         let sdc = GetDC(None);
         let dc = CreateCompatibleDC(Some(sdc));
@@ -458,7 +495,11 @@ fn text_mask(w: usize, h: usize, sc: f64, mode: Mode, ln: &Line) -> Vec<u8> {
             }
             let mut s: Vec<u16> = ln.s.encode_utf16().collect();
             DrawTextW(dc, &mut s, &mut r, DRAW_TEXT_FORMAT(ln.align) | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            std::ptr::copy_nonoverlapping(bits, out.as_mut_ptr(), w * h * 4);
+            // white text: the green channel is the coverage
+            let src = std::slice::from_raw_parts(bits as *const u8, w * h * 4);
+            for (d, px) in out.iter_mut().zip(src.chunks_exact(4)) {
+                *d = px[1];
+            }
             SelectObject(dc, old_f);
             SelectObject(dc, old);
             let _ = DeleteObject(bmp.into());
@@ -467,29 +508,21 @@ fn text_mask(w: usize, h: usize, sc: f64, mode: Mode, ln: &Line) -> Vec<u8> {
         let _ = DeleteDC(dc);
         ReleaseDC(None, sdc);
     }
-    OSD.with(|o| {
-        let mut o = o.borrow_mut();
-        if o.txt.len() > 64 {
-            o.txt.clear();
-        }
-        o.txt.insert(key, out.clone());
-    });
     out
 }
 
 fn present(w: usize, h: usize) {
-    let (hwnd, pix, was_visible) = OSD.with(|o| {
-        let o = o.borrow();
-        (o.hwnd, o.pix.clone(), o.visible)
-    });
+    let hwnd = OSD.with(|o| o.borrow().hwnd);
     unsafe {
         let sdc = GetDC(None);
         let dc = CreateCompatibleDC(Some(sdc));
         if let Some((bmp, bits)) = dib(dc, w, h) {
             let dst = std::slice::from_raw_parts_mut(bits, w * h * 4);
-            for (d, s) in dst.iter_mut().zip(pix.iter()) {
-                *d = (clampf(*s, 0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
+            OSD.with(|o| {
+                for (d, s) in dst.iter_mut().zip(o.borrow().pix.iter()) {
+                    *d = (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            });
             let old = SelectObject(dc, bmp.into());
             // the chosen corner of the monitor with the active window (the game), inside the work area
             let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
@@ -511,10 +544,9 @@ fn present(w: usize, h: usize) {
         }
         let _ = DeleteDC(dc);
         ReleaseDC(None, sdc);
-        if !was_visible {
-            pace_start(hwnd);
-        }
     }
+    // frames until the hint settles (tick stops them for the hold)
+    pace_start(hwnd);
     OSD.with(|o| {
         let mut o = o.borrow_mut();
         o.visible = true;
@@ -550,6 +582,11 @@ fn tick() {
         (o.hwnd, o.shown_at.elapsed().as_millis(), if o.mode == Mode::Battery { HOLD_BATT_MS } else { HOLD_MS })
     });
     if el < hold {
+        // nothing moves until the fade: no frames meanwhile, a timer starts them again for it
+        pace_stop();
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_FADE, (hold - el) as u32, None);
+        }
         return;
     }
     let a = 255 - ((el - hold) as f64 / FADE_MS * 255.0) as i64;
@@ -557,16 +594,19 @@ fn tick() {
         if a <= 0 {
             pace_stop();
             let _ = ShowWindow(hwnd, SW_HIDE);
-            OSD.with(|o| o.borrow_mut().visible = false);
+            // the buffers go while hidden (made again for the next hint)
+            OSD.with(|o| {
+                let mut o = o.borrow_mut();
+                o.visible = false;
+                (o.bg, o.pix, o.txt) = (Vec::new(), Vec::new(), Vec::new());
+                o.bg_key.clear();
+            });
             return;
         }
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: a as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
         let _ = UpdateLayeredWindow(hwnd, None, None, None, None, None, COLORREF(0), Some(&blend), ULW_ALPHA);
     }
 }
-
-#[allow(dead_code)]
-fn unused(_: HSTRING) {}
 
 #[cfg(test)]
 mod tests {
@@ -605,10 +645,10 @@ mod tests {
                 for x in 0..fw {
                     let i = (y * fw + x) * 4;
                     let o = ((y0 + y) * w + 8 + x) * 4;
-                    let a = pix[i + 3];
+                    let a = pix[i + 3] as f64;
                     for c in 0..3 {
                         // premultiplied BGR over the backdrop
-                        img[o + c] = ((pix[i + 2 - c] + img[o + c] as f64 / 255.0 * (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        img[o + c] = ((pix[i + 2 - c] as f64 + img[o + c] as f64 / 255.0 * (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }

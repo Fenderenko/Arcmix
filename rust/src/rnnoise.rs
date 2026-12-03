@@ -1077,9 +1077,12 @@ impl State {
         let mut denoise_in = [0f32; 24 + 48 + 42];
         m.input_dense.compute(&mut dense, inp);
         m.vad_gru.compute(&mut self.vad_state, &dense);
-        let mut v = [0f32; 1];
-        m.vad_out.compute(&mut v, &self.vad_state);
-        *vad = v[0];
+        // the voice probability itself is checked by the tests only; the GRU state above feeds the denoiser
+        if cfg!(test) {
+            let mut v = [0f32; 1];
+            m.vad_out.compute(&mut v, &self.vad_state);
+            *vad = v[0];
+        }
         noise_in[..24].copy_from_slice(&dense);
         noise_in[24..48].copy_from_slice(&self.vad_state);
         noise_in[48..].copy_from_slice(&inp[..42]);
@@ -1092,7 +1095,7 @@ impl State {
     }
 
     /// 480 samples in int16 scale → 480 cleaned ones (10 ms later), in place. Returns the voice
-    /// probability 0..1.
+    /// probability 0..1 (tests only; 0 otherwise).
     fn process_frame(&mut self, buf: &mut [f32]) -> f32 {
         let mut x = [0f32; FRAME];
         let a_hp = [-1.99599f32, 0.99600];
@@ -1104,6 +1107,10 @@ impl State {
             self.mem_hp[0] = (self.mem_hp[1] as f64 + (b_hp[0] as f64 * xi as f64 - a_hp[0] as f64 * yi as f64)) as f32;
             self.mem_hp[1] = (b_hp[1] as f64 * xi as f64 - a_hp[1] as f64 * yi as f64) as f32;
             x[i] = yi;
+        }
+        // digital silence: the filter state would decay into denormals
+        if self.mem_hp[0].abs() < 1e-30 && self.mem_hp[1].abs() < 1e-30 {
+            self.mem_hp = [0.0; 2];
         }
         let (mut ex, mut ep, mut exp, mut g) = ([0f32; BANDS], [0f32; BANDS], [0f32; BANDS], [0f32; BANDS]);
         let mut feat = [0f32; FEATURES];
@@ -1174,7 +1181,6 @@ pub struct Denoiser {
     q: Vec<f32>,
     q_head: usize,
     frame: [f32; FRAME],
-    pub vad: f32,
     /// how many times the queue ran empty (must not happen)
     pub under: usize,
 }
@@ -1190,13 +1196,13 @@ impl Denoiser {
         }
         let mut q = Vec::with_capacity(pre + 4 * FRAME);
         q.resize(pre, 0.0);
-        Denoiser { st: State::new(), up, down, acc: Vec::with_capacity(2 * FRAME), q, q_head: 0, frame: [0.0; FRAME], vad: 0.0, under: 0 }
+        Denoiser { st: State::new(), up, down, acc: Vec::with_capacity(2 * FRAME), q, q_head: 0, frame: [0.0; FRAME], under: 0 }
     }
 
     fn run_frame(&mut self) {
         self.frame.copy_from_slice(&self.acc[..FRAME]);
         self.acc.drain(..FRAME);
-        self.vad = self.st.process_frame(&mut self.frame);
+        self.st.process_frame(&mut self.frame);
         match &mut self.down {
             None => self.q.extend_from_slice(&self.frame),
             Some(d) => {

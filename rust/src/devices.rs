@@ -42,8 +42,6 @@ pub struct DevEq {
     pub min: f64,
     pub max: f64,
     pub bands: usize,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub comment: String,
     /// built-in headset presets (Nova Pro, GameDAC: "Flat", game presets and so on)
     #[serde(rename = "presetApi", skip_serializing_if = "String::is_empty")]
     pub preset_api: String,
@@ -229,7 +227,9 @@ struct Batt {
 }
 
 thread_local! {
-    static BATT: RefCell<Batt> = RefCell::new(Batt::default());
+    /// per receiver (headset::SLOT_NATIVE, SLOT_GENERIC): switching the active one neither repeats a hint nor
+    /// mixes the estimates
+    static BATT: RefCell<[Batt; 2]> = RefCell::new(Default::default());
 }
 
 static HOURS: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
@@ -238,17 +238,18 @@ pub fn batt_hours() -> f64 {
     *HOURS.lock().unwrap()
 }
 
-/// (UI thread) Notifications and the runtime estimate.
+/// (UI thread) Notifications and the runtime estimate of the active headset.
 pub fn on_battery(lvl: i32, charging: bool) {
-    let c = config::get();
+    let (full_notify, low_level, low_battery) = config::with(|c| (c.full_notify, c.low_level, c.low_battery));
+    let slot = (headset::active().unwrap_or(headset::SLOT_NATIVE) as usize).min(1);
     let now = Instant::now();
     // what to tell: "low" or "charged"
     let mut note: Option<&str> = None;
     BATT.with(|b| {
-        let b = &mut *b.borrow_mut();
+        let b = &mut b.borrow_mut()[slot];
         if charging {
             (b.drop_at, b.hours, b.low_sent) = (None, 0.0, false);
-            if lvl >= 100 && !b.full_sent && c.full_notify && b.was_charge {
+            if lvl >= 100 && !b.full_sent && full_notify && b.was_charge {
                 b.full_sent = true;
                 note = Some("charged");
             }
@@ -264,8 +265,8 @@ pub fn on_battery(lvl: i32, charging: bool) {
                     b.hours = (lvl as f64 / rate * 2.0).round() / 2.0;
                 }
             }
-            let thr = if c.low_level <= 0 { 20 } else { c.low_level };
-            if lvl <= thr && !b.low_sent && c.low_battery {
+            let thr = if low_level <= 0 { 20 } else { low_level };
+            if lvl <= thr && !b.low_sent && low_battery {
                 b.low_sent = true;
                 note = Some("low");
             } else if lvl > thr {

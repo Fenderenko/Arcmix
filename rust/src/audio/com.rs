@@ -2,7 +2,12 @@
 //! sessions, endpoint volume, and the undocumented Windows interfaces for the default device
 //! (IPolicyConfig) and per-app output (IAudioPolicyConfigFactory).
 
-use std::ffi::c_void;
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
@@ -10,7 +15,7 @@ use windows::{
         Foundation::PROPERTYKEY,
         Media::Audio::{
             AudioSessionState, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2,
-            IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eRender,
+            IDeviceTopology, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eRender,
         },
         Media::Audio::Endpoints::IAudioEndpointVolume,
         System::{
@@ -22,7 +27,7 @@ use windows::{
 };
 
 use super::AudioDev;
-use super::outprio::{is_headset_name, is_virtual_name};
+use super::outprio::{is_headset_name, is_virtual_on};
 
 /// The device enumerator, created once per thread (it is free-threaded, but each thread keeps its
 /// own so the COM initialization order does not matter).
@@ -121,24 +126,52 @@ pub struct Session {
     pub sys: bool,
 }
 
+/// Session managers of the active playback devices, kept between calls of `sessions`: activated anew when
+/// the devices change (audio::dev_generation), after an error and at least every 30 s (a missed device
+/// notification).
+#[derive(Default)]
+pub struct SessMgrs {
+    dgen: u64,
+    at: Option<Instant>,
+    list: Vec<(String, IAudioSessionManager2)>,
+}
+
 /// All sessions on all active playback devices; None — the enumerator failed (create it anew).
-pub fn sessions(en: &IMMDeviceEnumerator) -> Option<Vec<Session>> {
-    let mut out = Vec::new();
-    let coll = unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
-    let n = unsafe { coll.GetCount() }.unwrap_or(0);
-    for i in 0..n {
-        if let Ok(dev) = unsafe { coll.Item(i) } {
-            let dev_id = device_id(&dev);
-            sessions_of(&dev, &dev_id, &mut out);
+pub fn sessions(en: &IMMDeviceEnumerator, mgrs: &mut SessMgrs, dgen: u64) -> Option<Vec<Session>> {
+    if mgrs.dgen != dgen || mgrs.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+        let coll = unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
+        mgrs.list.clear();
+        let n = unsafe { coll.GetCount() }.unwrap_or(0);
+        for i in 0..n {
+            if let Ok(dev) = unsafe { coll.Item(i) } {
+                if let Ok(mgr) = unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) } {
+                    mgrs.list.push((device_id(&dev), mgr));
+                }
+            }
         }
+        (mgrs.dgen, mgrs.at) = (dgen, Some(Instant::now()));
+    }
+    let mut out = Vec::new();
+    let mut ok = true;
+    for (id, mgr) in &mgrs.list {
+        ok &= sessions_of_mgr(mgr, id, &mut out);
+    }
+    if !ok {
+        mgrs.at = None; // a dead manager (the audio service restarted): all activated anew next time
     }
     Some(out)
 }
 
 pub fn sessions_of(dev: &IMMDevice, dev_id: &str, out: &mut Vec<Session>) {
+    if let Ok(mgr) = unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) } {
+        sessions_of_mgr(&mgr, dev_id, out);
+    }
+}
+
+/// The sessions of one device's session manager; false — the session list could not be read.
+fn sessions_of_mgr(mgr: &IAudioSessionManager2, dev_id: &str, out: &mut Vec<Session>) -> bool {
     unsafe {
-        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
-        let Ok(se): windows::core::Result<IAudioSessionEnumerator> = mgr.GetSessionEnumerator() else { return };
+        let Ok(se): windows::core::Result<IAudioSessionEnumerator> = mgr.GetSessionEnumerator() else { return false };
         let n = se.GetCount().unwrap_or(0);
         for i in 0..n {
             let Ok(ctl) = se.GetSession(i) else { continue };
@@ -160,6 +193,7 @@ pub fn sessions_of(dev: &IMMDevice, dev_id: &str, out: &mut Vec<Session>) {
             }
         }
     }
+    true
 }
 
 pub fn get_vol(sav: &ISimpleAudioVolume) -> f32 {
@@ -178,6 +212,61 @@ pub fn endpoint_volume(dev: &IMMDevice) -> Option<IAudioEndpointVolume> {
 
 // ---------- device lists ----------
 
+/// The device bus — "bt", "usb", "jack" (built-in sound card), "virtual" or "" (not known).
+fn endpoint_bus(dev: &IMMDevice) -> String {
+    unsafe {
+        let Ok(topo) = dev.Activate::<IDeviceTopology>(CLSCTX_ALL, None) else { return String::new() };
+        let Ok(conn) = topo.GetConnector(0) else { return String::new() };
+        let Ok(p) = conn.GetDeviceIdConnectedTo() else { return String::new() };
+        let id = p.to_string().unwrap_or_default().to_lowercase();
+        CoTaskMemFree(Some(p.0 as *const _));
+        if id.contains("bth") {
+            "bt"
+        } else if id.contains("usb") {
+            "usb"
+        } else if ["hdaudio", "intelaudio", "acpi", "pci"].iter().any(|k| id.contains(k)) {
+            "jack"
+        } else if id.contains("root#") || id.contains("swd#") {
+            "virtual"
+        } else {
+            ""
+        }
+        .into()
+    }
+}
+
+static BUS_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// (any thread) A virtual cable by the device id and name, with the bus only if it is cached already
+/// (device lists fill the cache): an unknown bus leaves the name's verdict.
+pub fn is_virtual_id(id: &str, name: &str) -> bool {
+    is_virtual_on(name, "") && BUS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(id)).is_none_or(|b| is_virtual_on(name, b))
+}
+
+/// (any thread) The bus of a device by its id (`id` — device_id of `dev`): it does not change, so Windows
+/// is asked once per device.
+pub fn device_bus(dev: &IMMDevice, id: &str) -> String {
+    if let Some(b) = BUS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(id)) {
+        return b.clone();
+    }
+    let b = endpoint_bus(dev);
+    if !id.is_empty() {
+        let mut g = BUS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() > 256 {
+            m.clear();
+        }
+        m.insert(id.to_string(), b.clone());
+    }
+    b
+}
+
+/// (any thread) A virtual cable: by the name, a generic cable word only off a hardware bus (outprio::is_virtual_on).
+pub fn is_virtual_dev(dev: &IMMDevice, id: &str, name: &str) -> bool {
+    // the bus is asked only when the name looks like a cable (it can only narrow the name's verdict)
+    is_virtual_on(name, "") && is_virtual_on(name, &device_bus(dev, id))
+}
+
 /// Active playback (eRender) or recording (eCapture) devices: physical ones first, then virtual cables.
 pub fn list_flow(en: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<AudioDev> {
     let def = default_id(en, flow);
@@ -189,7 +278,7 @@ pub fn list_flow(en: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<AudioDev> {
                 return None;
             }
             let name = friendly_name(d);
-            Some(AudioDev { is_virtual: is_virtual_name(&name), default: id == def, id, name, ..Default::default() })
+            Some(AudioDev { is_virtual: is_virtual_dev(d, &id, &name), default: id == def, id, name, ..Default::default() })
         })
         .collect();
     l.sort_by_key(|d| d.is_virtual); // stable: Windows' order inside each kind
@@ -243,7 +332,7 @@ pub fn off_cables(en: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<AudioDev> {
         .iter()
         .filter_map(|d| {
             let (id, name) = (device_id(d), friendly_name(d));
-            (!id.is_empty() && is_virtual_name(&name)).then_some(AudioDev { id, name, is_virtual: true, off: true, ..Default::default() })
+            (!id.is_empty() && is_virtual_dev(d, &id, &name)).then_some(AudioDev { id, name, is_virtual: true, off: true, ..Default::default() })
         })
         .collect()
 }
@@ -280,7 +369,14 @@ pub fn auto_mic(capture: &[AudioDev]) -> Option<String> {
     headset.or(first).or(def)
 }
 
+/// auto_mic without walking all recording devices while Windows' default is a real microphone.
 pub fn auto_mic_id(en: &IMMDeviceEnumerator) -> String {
+    if let Ok(d) = unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole) } {
+        let id = device_id(&d);
+        if !id.is_empty() && !is_virtual_dev(&d, &id, &friendly_name(&d)) {
+            return id;
+        }
+    }
     auto_mic(&list_flow(en, eCapture)).unwrap_or_default()
 }
 
@@ -414,11 +510,6 @@ impl AppRouting {
         drop(h);
         ok
     }
-}
-
-#[allow(dead_code)]
-pub fn role_console() -> ERole {
-    eConsole
 }
 
 #[cfg(test)]

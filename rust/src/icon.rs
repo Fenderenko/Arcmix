@@ -23,6 +23,7 @@ const INK_LIGHT: [f64; 3] = [0.09, 0.09, 0.09];
 const BAR_DARK: f64 = 0.011;
 const BAR_LIGHT: f64 = 0.855;
 
+#[derive(Clone, Copy, PartialEq)]
 pub struct IconParams {
     pub size: usize,
     /// -100..100 (plus = quieter game, louder chat)
