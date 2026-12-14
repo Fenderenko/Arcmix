@@ -239,7 +239,7 @@
   // every setting row: an icon tile that says what it is about
   var ROWIC = { swAuto: 'power', langSel: 'globe', swWinCtl: 'monitor', swTaskbar: 'pin', swOsd: 'msg', osdCorner: 'corner', swSounds: 'bell', swMicHk: 'keyboard',
     swPtt: 'mic', swLow: 'battery', swFull: 'batfull', swSwitch: 'refresh', swCables: 'cable', swOnLost: 'refresh', swSwitchMic: 'mic', outOrder: 'list', swMfx: 'wand', swDenoise: 'sparkles', swComp: 'sliders',
-    swMonLive: 'headphones', swRt: 'route', swOled: 'moon', swMfxSleep: 'moon', swMeters: 'activity', swDuckMedia: 'duck', wheelSeg: 'mouse', swChatHs: 'msg' };
+    swMonLive: 'headphones', swRt: 'route', swOled: 'moon', swMfxSleep: 'moon', swMfxOwn: 'mic',swMeters: 'activity', swDuckMedia: 'duck', wheelSeg: 'mouse', swChatHs: 'msg' };
   Object.keys(ROWIC).forEach(function (id) {
     var el = $(id), row = el && el.closest('.row');
     if (row && !row.querySelector('.ri')) row.insertAdjacentHTML('afterbegin', '<span class="ri">' + icon(ROWIC[id], 15) + '</span>');
@@ -1753,6 +1753,15 @@
       fillSel('mfxIn', [opt('', tx('Як у Windows') + (defName() ? ' — ' + defName() : ''), md)].concat(((DEVS.capture) || []).filter(function (d) { return !d.virtual || d.id === md; }).map(function (d) { return opt(d.id, d.name, md); })), md);
       fillSel('mfxOut', [opt('', tx('— оберіть кабель —'), mf.out)].concat(vs.map(function (d) { return opt(d.id, cabName(d), mf.out, used.indexOf(d.id) >= 0); })), mf.out);
     }
+    // own processing settings of the microphone in use (Config::follow_mic); none for "As in Windows"
+    var mid = c.micDev || '', own = !!mid && c.micFxFor === mid;
+    var mname = mid && DEVS ? ((DEVS.capture || []).filter(function (d) { return d.id === mid; })[0] || {}).name : '';
+    $('mfxOwnRow').classList.toggle('hide', !mid);
+    setSw('swMfxOwn', own);
+    $('mfxOwnSub').textContent = (own ? tx('Шумодав, компресор, поріг, плагіни й порядок кроків — свої для «%s». Інші мікрофони беруть спільні.') : tx('Зараз — спільні налаштування. Увімкніть, щоб «%s» мав свої: Arcmix підтягуватиме їх щоразу, як ви перемикаєтеся на нього.')).replace('%s', function () { return mname || tx('цей мікрофон'); });
+    // the NVIDIA libraries stay in the process once loaded: a restart frees them
+    var nvUsed = mf.on && mf.denoise && kind === 'nv';
+    $('nvFree').classList.toggle('hide', !(nv.inProc && !nvUsed));
     var pair = (vs.filter(function (d) { return d.id === mf.out; })[0] || {}).pair;
     // with a known pair the app makes it Windows' default microphone while processing runs (audio::sync_fx_mic)
     $('mfxHint').textContent = mf.out ? (pair ? tx('Поки обробка ввімкнена, мікрофоном Windows стоїть «%s»: Discord, гра й OBS з мікрофоном за замовчуванням чують оброблений голос.').replace('%s', function () { return pair; }) : tx('У Discord, грі чи OBS оберіть мікрофоном інший кінець цього кабелю.')) : '';
@@ -1796,6 +1805,8 @@
     }
   }
   $('mfxIn').onchange = function () { api('/api/mic', { dev: this.value }); };
+  $('swMfxOwn').onclick = function () { var c = S.cfg; api('/api/micfx', { own: !(c.micDev && c.micFxFor === c.micDev) }); };
+  $('nvFreeBtn').onclick = function () { this.disabled = true; api('/api/restart', {}); };
   // a cable switched off in Windows is switched on when picked: the lists anew after that
   function cabPicked(id) { if (virt().some(function (d) { return d.id === id && d.off; })) setTimeout(function () { loadDevs(); }, 1500); }
   $('mfxOut').onchange = function () { api('/api/micfx', { out: this.value }); cabPicked(this.value); };

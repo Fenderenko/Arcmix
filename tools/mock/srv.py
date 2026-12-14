@@ -210,7 +210,9 @@ class H(http.server.BaseHTTPRequestHandler):
                     if x['id']==body['id']: x['on']=body['on']
             elif body['op']=='remove': STATE['cfg']['micFx']['plugins']=[x for x in pl if x['id']!=body['id']]
         elif p=='/api/mic' and 'dev' in body: STATE['cfg']['micDev']=body['dev']
-        elif p=='/api/micfx': STATE['cfg']['micFx'].update(body)
+        elif p=='/api/micfx':
+            if 'own' in body: STATE['cfg']['micFxFor']=STATE['cfg']['micDev'] if body.pop('own') else ''
+            STATE['cfg']['micFx'].update(body)
         elif p=='/api/eqpreset': STATE['device']['hwPreset']=body['value']
         elif p=='/api/dev':
             for st in STATE['device'].get('settings',[]):

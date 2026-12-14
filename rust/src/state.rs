@@ -57,6 +57,9 @@ pub struct CfgJson {
     pub route: RouteCfg,
     #[serde(rename = "micFx")]
     pub mic_fx: MicFxCfg,
+    /// the microphone whose own processing settings are in micFx ("" — the shared ones)
+    #[serde(rename = "micFxFor")]
+    pub mic_fx_for: String,
     #[serde(rename = "softEq")]
     pub soft_eq: BTreeMap<String, SoftEq>,
     #[serde(rename = "micDev")]
@@ -278,6 +281,7 @@ pub fn build() -> StateJson {
             custom_b: c.custom_b.clone(),
             route: c.route.clone(),
             mic_fx: c.mic_fx.clone(),
+            mic_fx_for: c.mic_fx_for.clone(),
             soft_eq: c.soft_eq.clone(),
             mic_dev: c.mic_dev.clone(),
             auto_switch: c.auto_switch,

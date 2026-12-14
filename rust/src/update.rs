@@ -105,6 +105,16 @@ pub fn install(l: &Latest) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts a new copy of the running exe that waits for this one to quit (main: --after-update) and shows
+/// its window; the caller quits then. Frees what cannot be unloaded from a running process (the NVIDIA
+/// libraries).
+pub fn restart() -> Result<(), String> {
+    let cur = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(&cur).arg("--after-update").arg(std::process::id().to_string()).spawn().map_err(|e| e.to_string())?;
+    logf!("restart: a new copy started");
+    Ok(())
+}
+
 /// (the new copy, before anything else) The previous copy is still quitting: waited for (it holds the
 /// single-copy mutex), its renamed exe removed after.
 pub fn after_update(pid: u32) {

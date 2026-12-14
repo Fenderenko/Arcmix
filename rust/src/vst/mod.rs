@@ -832,13 +832,14 @@ fn save_state() {
             states.insert(p.id.clone(), base64_encode(&b));
         }
     }
-    // unchanged states are not written (an open editor is read every 10 s)
-    let changed = !states.is_empty() && config::with(|c| c.mic_fx.plugins.iter().any(|s| states.get(&s.id).is_some_and(|v| *v != s.state)));
+    // unchanged states are not written (an open editor is read every 10 s); a plugin of a set another
+    // microphone took over (being unloaded now) saves into that set: slot ids are unique across sets
+    let changed = !states.is_empty() && config::with(|c| c.plugin_slots().any(|s| states.get(&s.id).is_some_and(|v| *v != s.state)));
     if !changed {
         return;
     }
     config::set(|c| {
-        for s in c.mic_fx.plugins.iter_mut() {
+        for s in c.plugin_slots_mut() {
             if let Some(v) = states.remove(&s.id) {
                 s.state = v;
             }

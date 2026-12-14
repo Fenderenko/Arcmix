@@ -99,8 +99,18 @@ pub struct Config {
     pub dev_settings: BTreeMap<String, BTreeMap<String, f64>>,
 
     pub route: RouteCfg,
+    /// the processing of the microphone in use (MicFxSet part: its own or the shared one, see mic_fx_for)
     #[serde(rename = "micFx")]
     pub mic_fx: MicFxCfg,
+    /// the microphone whose own processing settings are in mic_fx; "" — mic_fx holds the shared ones
+    #[serde(rename = "micFxFor", skip_serializing_if = "String::is_empty")]
+    pub mic_fx_for: String,
+    /// microphone id → its own processing settings (stored while another microphone is in use)
+    #[serde(rename = "micFxOwn", deserialize_with = "null_default", skip_serializing_if = "BTreeMap::is_empty")]
+    pub mic_fx_own: BTreeMap<String, MicFxSet>,
+    /// the shared processing settings, stored while a microphone with its own ones is in use
+    #[serde(rename = "micFxShared", skip_serializing_if = "Option::is_none")]
+    pub mic_fx_shared: Option<MicFxSet>,
     #[serde(rename = "softEq", deserialize_with = "null_default", skip_serializing_if = "BTreeMap::is_empty")]
     pub soft_eq: BTreeMap<String, SoftEq>,
     /// AutoEQ corrections through Equalizer APO: output device id → curve
@@ -315,6 +325,74 @@ impl Default for MicFxCfg {
     }
 }
 
+/// The part of the microphone processing a microphone may have of its own: the denoiser, the
+/// compressor, the gate, the limit, the order of the steps and the plugins with their state.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MicFxSet {
+    pub gate: f64,
+    pub ceil: f64,
+    pub denoise: bool,
+    #[serde(rename = "denoiseKind")]
+    pub denoise_kind: String,
+    #[serde(rename = "nvMode")]
+    pub nv_mode: String,
+    #[serde(rename = "nvStrength")]
+    pub nv_strength: i32,
+    pub comp: bool,
+    #[serde(rename = "compDb")]
+    pub comp_db: f64,
+    #[serde(rename = "compRatio")]
+    pub comp_ratio: f64,
+    #[serde(rename = "compGain")]
+    pub comp_gain: f64,
+    #[serde(deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    #[serde(deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<VstSlot>,
+}
+
+impl Default for MicFxSet {
+    fn default() -> Self {
+        MicFxCfg::default().set()
+    }
+}
+
+impl MicFxCfg {
+    /// The part a microphone may have of its own.
+    pub fn set(&self) -> MicFxSet {
+        MicFxSet {
+            gate: self.gate,
+            ceil: self.ceil,
+            denoise: self.denoise,
+            denoise_kind: self.denoise_kind.clone(),
+            nv_mode: self.nv_mode.clone(),
+            nv_strength: self.nv_strength,
+            comp: self.comp,
+            comp_db: self.comp_db,
+            comp_ratio: self.comp_ratio,
+            comp_gain: self.comp_gain,
+            order: self.order.clone(),
+            plugins: self.plugins.clone(),
+        }
+    }
+
+    pub fn put_set(&mut self, s: MicFxSet) {
+        self.gate = s.gate;
+        self.ceil = s.ceil;
+        self.denoise = s.denoise;
+        self.denoise_kind = s.denoise_kind;
+        self.nv_mode = s.nv_mode;
+        self.nv_strength = s.nv_strength;
+        self.comp = s.comp;
+        self.comp_db = s.comp_db;
+        self.comp_ratio = s.comp_ratio;
+        self.comp_gain = s.comp_gain;
+        self.order = s.order;
+        self.plugins = s.plugins;
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SoftEq {
@@ -396,6 +474,9 @@ impl Default for Config {
             dev_settings: BTreeMap::new(),
             route: RouteCfg::default(),
             mic_fx: MicFxCfg::default(),
+            mic_fx_for: String::new(),
+            mic_fx_own: BTreeMap::new(),
+            mic_fx_shared: None,
             soft_eq: BTreeMap::new(),
             auto_eq: BTreeMap::new(),
             routed_apps: Vec::new(),
@@ -458,6 +539,64 @@ impl Config {
     pub fn mic_fx_live(&self) -> bool {
         self.mic_fx.on && self.cables
     }
+
+    /// Keeps the processing settings of the microphone in use in mic_fx: its own ones when it has them,
+    /// the shared ones otherwise; the ones leaving mic_fx are stored where they belong. The set in use
+    /// is never stored twice.
+    pub fn follow_mic(&mut self) {
+        let mic = &self.mic_dev;
+        let want = if !mic.is_empty() && (self.mic_fx_for == *mic || self.mic_fx_own.contains_key(mic)) { mic.clone() } else { String::new() };
+        if want == self.mic_fx_for {
+            return;
+        }
+        let cur = self.mic_fx.set();
+        if self.mic_fx_for.is_empty() {
+            self.mic_fx_shared = Some(cur);
+        } else {
+            self.mic_fx_own.insert(std::mem::take(&mut self.mic_fx_for), cur);
+        }
+        let next = if want.is_empty() { self.mic_fx_shared.take() } else { self.mic_fx_own.remove(&want) };
+        if let Some(s) = next {
+            self.mic_fx.put_set(s);
+        }
+        self.mic_fx_for = want;
+    }
+
+    /// Own processing settings for the microphone in use (on: a copy of the shared ones to change apart)
+    /// or back to the shared ones (off: its own are forgotten). Nothing for "As in Windows".
+    pub fn set_mic_own(&mut self, on: bool) {
+        self.follow_mic();
+        let id = self.mic_dev.clone();
+        if id.is_empty() || on == (self.mic_fx_for == id) {
+            return;
+        }
+        if on {
+            let shared = self.mic_fx.set();
+            let mut own = shared.clone();
+            // a loaded plugin and the state saved from it belong to one set: the copies get ids of their own
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            for (i, p) in own.plugins.iter_mut().enumerate() {
+                p.id = format!("{t:x}{i:02x}");
+            }
+            self.mic_fx_shared = Some(shared);
+            self.mic_fx.put_set(own);
+            self.mic_fx_for = id;
+        } else {
+            if let Some(s) = self.mic_fx_shared.take() {
+                self.mic_fx.put_set(s);
+            }
+            self.mic_fx_for.clear();
+        }
+    }
+
+    /// Every plugin slot: in use, stored for other microphones and the shared ones.
+    pub fn plugin_slots(&self) -> impl Iterator<Item = &VstSlot> {
+        self.mic_fx.plugins.iter().chain(self.mic_fx_own.values().flat_map(|s| s.plugins.iter())).chain(self.mic_fx_shared.iter().flat_map(|s| s.plugins.iter()))
+    }
+
+    pub fn plugin_slots_mut(&mut self) -> impl Iterator<Item = &mut VstSlot> {
+        self.mic_fx.plugins.iter_mut().chain(self.mic_fx_own.values_mut().flat_map(|s| s.plugins.iter_mut())).chain(self.mic_fx_shared.iter_mut().flat_map(|s| s.plugins.iter_mut()))
+    }
     /// The cable of a routing category: "" when none is chosen or it carries the processed
     /// microphone — the microphone wins, so game sound never reaches the people in a call.
     pub fn route_cable(&self, cat: &str) -> &str {
@@ -511,22 +650,29 @@ pub fn generation() -> u64 {
     GEN.load(Ordering::Acquire)
 }
 
-pub fn replace(c: Config) {
+pub fn replace(mut c: Config) {
+    c.follow_mic();
     *lock() = Some(c);
     GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Applies f under the lock; true when the settings differ afterwards (the generation grows then).
 fn change(f: impl FnOnce(&mut Config)) -> bool {
-    let changed = {
+    let (changed, swapped) = {
         let mut g = lock();
         let c = g.get_or_insert_with(Config::default);
         let before = c.clone();
         f(c);
-        *c != before
+        // another microphone takes its own processing settings (or the shared ones)
+        c.follow_mic();
+        (*c != before, c.mic_fx_for != before.mic_fx_for)
     };
     if changed {
         GEN.fetch_add(1, Ordering::AcqRel);
+    }
+    if swapped {
+        // the plugins of the set taken load, those of the set left save their state and unload
+        util::run_on_ui(crate::vst::sync);
     }
     changed
 }
@@ -924,5 +1070,50 @@ mod tests {
     fn hex() {
         assert_eq!(parse_hex("#FF8DB4"), Some([0xFF, 0x8D, 0xB4]));
         assert_eq!(parse_hex("zz0000"), None);
+    }
+
+    #[test]
+    fn mic_own_settings_follow_the_microphone() {
+        let slot = |id: &str| VstSlot { id: id.into(), path: "p.dll".into(), on: true, state: String::new() };
+        let mut c = Config::default();
+        c.mic_dev = "xlr".into();
+        c.mic_fx.gate = -50.0;
+        c.mic_fx.plugins = vec![slot("a")];
+        c.follow_mic();
+        assert!(c.mic_fx_for.is_empty() && c.mic_fx_shared.is_none(), "no own settings: nothing moves");
+        // own settings: a copy with plugin ids of its own
+        c.set_mic_own(true);
+        assert_eq!(c.mic_fx_for, "xlr");
+        assert_ne!(c.mic_fx.plugins[0].id, "a");
+        assert_eq!(c.mic_fx_shared.as_ref().unwrap().plugins[0].id, "a");
+        c.mic_fx.gate = -30.0;
+        // another microphone takes the shared ones, the own ones are stored
+        c.mic_dev = "hs".into();
+        c.follow_mic();
+        assert_eq!((c.mic_fx_for.as_str(), c.mic_fx.gate, c.mic_fx.plugins[0].id.as_str()), ("", -50.0, "a"));
+        assert_eq!(c.mic_fx_own["xlr"].gate, -30.0);
+        c.mic_fx.gate = -45.0;
+        // back: the own ones again, the shared ones stored with their change
+        c.mic_dev = "xlr".into();
+        c.follow_mic();
+        assert_eq!((c.mic_fx_for.as_str(), c.mic_fx.gate), ("xlr", -30.0));
+        assert!(c.mic_fx_own.is_empty());
+        assert_eq!(c.mic_fx_shared.as_ref().unwrap().gate, -45.0);
+        assert_eq!(c.plugin_slots().count(), 2);
+        // off: the shared ones back, the own ones forgotten
+        c.set_mic_own(false);
+        assert_eq!((c.mic_fx_for.as_str(), c.mic_fx.gate, c.mic_fx.plugins[0].id.as_str()), ("", -45.0, "a"));
+        assert!(c.mic_fx_shared.is_none() && c.mic_fx_own.is_empty());
+        // "As in Windows" has none
+        c.mic_dev.clear();
+        c.set_mic_own(true);
+        assert!(c.mic_fx_for.is_empty());
+        // the processing switch and the cable are not part of a set
+        c.mic_dev = "xlr".into();
+        c.set_mic_own(true);
+        c.mic_fx.on = true;
+        c.mic_dev = "hs".into();
+        c.follow_mic();
+        assert!(c.mic_fx.on);
     }
 }

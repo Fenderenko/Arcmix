@@ -173,6 +173,10 @@
       <div class="sub" style="margin:6px 0 6px">Мікрофон</div>
       <select class="sel wide" id="mfxIn" aria-label="Мікрофон"></select>
       <div class="sub" style="margin-top:6px">Той самий мікрофон, що й на головному екрані: гучність, вимкнення й «натисни, щоб говорити» діють саме на нього.</div>
+      <div class="row hide" id="mfxOwnRow" style="margin-top:6px">
+        <div class="grow"><div>Окремі налаштування для цього мікрофона</div><div class="sub" id="mfxOwnSub"></div></div>
+        <button class="sw" id="swMfxOwn" role="switch" aria-label="Окремі налаштування для цього мікрофона"><i></i></button>
+      </div>
       <div class="sub" style="margin:10px 0 6px">Передавати в (віртуальний кабель)</div>
       <select class="sel wide" id="mfxOut" aria-label="Передавати в (віртуальний кабель)"></select>
       <div class="sub" style="margin:6px 0 14px" id="mfxHint"></div>
@@ -237,6 +241,7 @@
         <div id="dnBox">
           <div class="seg" id="dnKind" style="margin:2px 0 6px"><button data-v="rnn">Легкий</button><button data-v="nv">NVIDIA RTX</button></div>
           <div class="sub" id="dnHint"></div>
+          <div class="note hide" id="nvFree" style="margin-top:8px">Бібліотеки NVIDIA ще в пам’яті — вони звільняються лише з перезапуском Arcmix. Мікрофон замовкне на 1–2 секунди.<br><button class="chip" id="nvFreeBtn" style="margin-top:8px">Звільнити пам’ять</button></div>
           <div class="hide" id="nvOpts" style="margin-top:8px">
             <div class="seg" id="nvMode"><button data-v="denoise">Шум</button><button data-v="dereverb">Луна</button><button data-v="both">Шум і луна</button></div>
             <div class="slv"><span>Сила</span><b id="nvStrV"></b></div>

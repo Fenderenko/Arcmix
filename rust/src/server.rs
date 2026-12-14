@@ -217,6 +217,8 @@ struct MicFxReq {
     comp_gain: Option<f64>,
     order: Option<Vec<String>>,
     sleep: Option<bool>,
+    /// own processing settings for the microphone in use (Config::set_mic_own)
+    own: Option<bool>,
 }
 
 fn route(r: &Request, s: &mut TcpStream) -> Reply {
@@ -507,9 +509,14 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
         "/api/micfx" => {
             if let Some(v) = r.json::<MicFxReq>() {
                 // slider values only (sent several times a second while dragged): written to disk once, later
-                let values = v.on.is_none() && v.out.is_none() && v.denoise.is_none() && v.denoise_kind.is_none() && v.nv_mode.is_none() && v.comp.is_none() && v.order.is_none() && v.sleep.is_none();
+                let values = v.on.is_none() && v.out.is_none() && v.denoise.is_none() && v.denoise_kind.is_none() && v.nv_mode.is_none() && v.comp.is_none() && v.order.is_none() && v.sleep.is_none() && v.own.is_none();
                 let out = v.out.clone();
+                let own = v.own;
                 let apply = |c: &mut Config| {
+                    // first: the values below then go to the set just taken
+                    if let Some(x) = own {
+                        c.set_mic_own(x);
+                    }
                     let m = &mut c.mic_fx;
                     if let Some(x) = v.on {
                         m.on = x;
@@ -653,6 +660,20 @@ fn route(r: &Request, s: &mut TcpStream) -> Reply {
                 }
             }
         }
+        "/api/restart" => match crate::update::restart() {
+            Ok(()) => {
+                // after the answer is sent: the new copy waits for this one to quit
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    util::post_ui(crate::WM_QUIT_REQ, 0);
+                });
+                http::json(&json!({ "ok": true }))
+            }
+            Err(e) => {
+                logf!("restart failed: {e}");
+                http::json(&json!({ "err": e }))
+            }
+        },
         "/api/vst/scan" => http::json(&crate::vst::scan()),
         "/api/vst/pick" => {
             util::run_on_ui(crate::vst::pick);

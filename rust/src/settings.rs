@@ -163,7 +163,7 @@ pub fn make_report() -> Result<String, String> {
         }
     }
     let mut c = config::get();
-    for p in c.mic_fx.plugins.iter_mut() {
+    for p in c.plugin_slots_mut() {
         p.state.clear(); // plugin state is large and tells nothing for diagnostics
     }
     if let Ok(b) = serde_json::to_vec_pretty(&c) {

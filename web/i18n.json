@@ -458,6 +458,16 @@
    "pt": "Quaisquer fones, alto-falantes e microfones: balanço de apps, EQ Windows, processamento do microfone, atenuação automática, prioridade de dispositivos.",
    "tr": "Her türlü kulaklık, hoparlör ve mikrofon: uygulama dengesi, EQ Windows, mikrofon işleme, otomatik kısma, aygıt önceliği."
   },
+  "Бібліотеки NVIDIA ще в пам’яті — вони звільняються лише з перезапуском Arcmix. Мікрофон замовкне на 1–2 секунди.": {
+   "de": "Die NVIDIA-Bibliotheken sind noch im Speicher: nur ein Neustart von Arcmix gibt sie frei. Das Mikrofon verstummt für 1–2 Sekunden.",
+   "en": "The NVIDIA libraries are still in memory: only restarting Arcmix frees them. The microphone goes silent for 1–2 seconds.",
+   "es": "Las bibliotecas de NVIDIA siguen en memoria: solo reiniciar Arcmix las libera. El micrófono se silencia 1–2 segundos.",
+   "fr": "Les bibliothèques NVIDIA sont encore en mémoire : seul un redémarrage d'Arcmix les libère. Le micro se tait 1 à 2 secondes.",
+   "it": "Le librerie NVIDIA sono ancora in memoria: solo il riavvio di Arcmix le libera. Il microfono tace per 1–2 secondi.",
+   "pl": "Biblioteki NVIDIA są wciąż w pamięci: zwalnia je tylko ponowne uruchomienie Arcmix. Mikrofon zamilknie na 1–2 sekundy.",
+   "pt": "As bibliotecas da NVIDIA ainda estão na memória: só reiniciar o Arcmix as libera. O microfone fica mudo por 1–2 segundos.",
+   "tr": "NVIDIA kitaplıkları hâlâ bellekte: onları yalnızca Arcmix'i yeniden başlatmak serbest bırakır. Mikrofon 1–2 saniye sessiz kalır."
+  },
   "Більше басу": {
    "de": "Mehr Bass",
    "en": "Bass boost",
@@ -1548,6 +1558,16 @@
    "pt": "Há uma chamada em andamento no %s — o Windows está abaixando os outros sons (%a). Não é o Arcmix.",
    "tr": "%s içinde arama sürüyor — Windows diğer sesleri kısıyor (%a). Bu Arcmix değil."
   },
+  "Зараз — спільні налаштування. Увімкніть, щоб «%s» мав свої: Arcmix підтягуватиме їх щоразу, як ви перемикаєтеся на нього.": {
+   "de": "Jetzt gemeinsame Einstellungen. Einschalten, damit „%s“ eigene hat: Arcmix lädt sie, sobald Sie zu ihm wechseln.",
+   "en": "Shared settings now. Turn on to give “%s” its own: Arcmix loads them whenever you switch to it.",
+   "es": "Ahora, ajustes comunes. Actívalo para que «%s» tenga los suyos: Arcmix los carga cada vez que cambias a él.",
+   "fr": "Réglages communs pour l'instant. Activez pour donner à « %s » les siens : Arcmix les charge chaque fois que vous passez à ce micro.",
+   "it": "Ora impostazioni comuni. Attiva per dare a «%s» le sue: Arcmix le carica ogni volta che passi a questo microfono.",
+   "pl": "Teraz wspólne ustawienia. Włącz, by „%s” miał własne: Arcmix wczyta je za każdym razem, gdy na niego przełączysz.",
+   "pt": "Agora, configurações comuns. Ative para que “%s” tenha as suas: o Arcmix as carrega sempre que você muda para ele.",
+   "tr": "Şu an ortak ayarlar. “%s” kendi ayarlarına sahip olsun diye açın: ona her geçtiğinizde Arcmix onları yükler."
+  },
   "Заряд": {
    "de": "Akku",
    "en": "Battery",
@@ -1707,6 +1727,16 @@
    "pl": "Sygnały dźwiękowe",
    "pt": "Sinais sonoros",
    "tr": "Sesli uyarılar"
+  },
+  "Звільнити пам’ять": {
+   "de": "Speicher freigeben",
+   "en": "Free memory",
+   "es": "Liberar memoria",
+   "fr": "Libérer la mémoire",
+   "it": "Libera memoria",
+   "pl": "Zwolnij pamięć",
+   "pt": "Liberar memória",
+   "tr": "Belleği boşalt"
   },
   "Звіт для діагностики": {
    "de": "Diagnosebericht",
@@ -2827,6 +2857,16 @@
    "pl": "Własna krzywa grupy działa, gdy grupa gra do własnego kabla wirtualnego: Ustawienia → Urządzenia → Routing dźwięku",
    "pt": "A curva própria de um grupo funciona quando ele toca no seu próprio cabo virtual: Configurações → Dispositivos → Roteamento de áudio",
    "tr": "Bir grubun kendi eğrisi, grup kendi sanal kablosuna çaldığında çalışır: Ayarlar → Aygıtlar → Ses yönlendirme"
+  },
+  "Окремі налаштування для цього мікрофона": {
+   "de": "Eigene Einstellungen für dieses Mikrofon",
+   "en": "Own settings for this microphone",
+   "es": "Ajustes propios para este micrófono",
+   "fr": "Réglages propres à ce micro",
+   "it": "Impostazioni proprie per questo microfono",
+   "pl": "Osobne ustawienia dla tego mikrofonu",
+   "pt": "Configurações próprias para este microfone",
+   "tr": "Bu mikrofon için ayrı ayarlar"
   },
   "Оновити до %s": {
    "de": "Auf %s aktualisieren",
@@ -4738,6 +4778,16 @@
    "pt": "A supressão de ruído e o processamento do microfone não funcionam: não há cabo virtual. Instale o VB-CABLE gratuito e reinicie o PC.",
    "tr": "Gürültü bastırma ve mikrofon işleme çalışmıyor: sanal kablo yok. Ücretsiz VB-CABLE'ı kurun ve bilgisayarı yeniden başlatın."
   },
+  "Шумодав, компресор, поріг, плагіни й порядок кроків — свої для «%s». Інші мікрофони беруть спільні.": {
+   "de": "Rauschunterdrückung, Kompressor, Gate, Plug-ins und Reihenfolge der Schritte sind eigene für „%s“. Andere Mikrofone nutzen die gemeinsamen.",
+   "en": "Noise suppression, compressor, gate, plugins and the order of steps are its own for “%s”. Other microphones take the shared ones.",
+   "es": "Supresión de ruido, compresor, puerta, plugins y orden de los pasos son propios de «%s». Los demás micrófonos usan los comunes.",
+   "fr": "Suppression du bruit, compresseur, gate, plugins et ordre des étapes sont propres à « %s ». Les autres micros prennent les réglages communs.",
+   "it": "Riduzione del rumore, compressore, gate, plugin e ordine dei passaggi sono propri di «%s». Gli altri microfoni usano quelli comuni.",
+   "pl": "Tłumienie szumów, kompresor, bramka, wtyczki i kolejność kroków są osobne dla „%s”. Inne mikrofony biorą wspólne.",
+   "pt": "Supressão de ruído, compressor, gate, plugins e ordem das etapas são próprios de “%s”. Os outros microfones usam os comuns.",
+   "tr": "Gürültü engelleme, kompresör, kapı, eklentiler ve adımların sırası “%s” için ayrıdır. Diğer mikrofonlar ortak ayarları kullanır."
+  },
   "Шумозаглушення": {
    "de": "Geräuschunterdrückung",
    "en": "Noise cancelling",
@@ -5657,6 +5707,16 @@
    "pl": "min",
    "pt": "min",
    "tr": "dk"
+  },
+  "цей мікрофон": {
+   "de": "dieses Mikrofon",
+   "en": "this microphone",
+   "es": "este micrófono",
+   "fr": "ce micro",
+   "it": "questo microfono",
+   "pl": "ten mikrofon",
+   "pt": "este microfone",
+   "tr": "bu mikrofon"
   },
   "через віртуальний кабель": {
    "de": "über ein virtuelles Kabel",

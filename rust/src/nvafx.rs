@@ -254,7 +254,13 @@ static SLOT: Mutex<Option<Model>> = Mutex::new(None);
 pub struct NvStatus {
     pub state: &'static str,
     pub modes: Vec<&'static str>,
+    /// the NVIDIA libraries (CUDA, TensorRT) are in the process: they stay until it exits
+    #[serde(rename = "inProc")]
+    pub in_proc: bool,
 }
+
+/// An effect was loaded (or tried) this run: its libraries stay in the process.
+static IN_PROC: AtomicBool = AtomicBool::new(false);
 
 pub fn status() -> NvStatus {
     // sdk_dir() requires the denoiser model: bit 0 is available()
@@ -267,7 +273,7 @@ pub fn status() -> NvStatus {
         _ => "ready",
     };
     let modes = MODES.iter().enumerate().filter(|(i, _)| bits & 1 << i != 0).map(|(_, m)| m.0).collect();
-    NvStatus { state, modes }
+    NvStatus { state, modes, in_proc: IN_PROC.load(Ordering::Relaxed) }
 }
 
 /// Loads the effect of the wanted mode in the background unless it waits already, a stream runs it
@@ -285,6 +291,7 @@ pub fn preload() {
         .spawn(move || {
             // an effect of another mode nobody took is freed here, off the audio thread and outside the lock
             drop(SLOT.lock().ok().and_then(|mut s| s.take()));
+            IN_PROC.store(true, Ordering::Relaxed);
             let t = std::time::Instant::now();
             match Model::load(mode) {
                 Ok(m) => {
